@@ -1,14 +1,11 @@
 package com.ticketing.secondary.client;
 
+import com.ticketing.common.http.Downstream;
 import com.ticketing.secondary.config.ClientProperties;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
-import org.apache.hc.core5.util.Timeout;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 
@@ -17,29 +14,22 @@ import java.math.BigDecimal;
  *
  * isEventOpenForSales — fail-open (secondary market is advisory; saga is the final authority)
  * getTicketFacePrice  — fail-closed (we must know the face price to enforce the price cap)
+ *
+ * Both methods share one circuit breaker: they call the same service, so one
+ * failing tells the other the service is down.
  */
 @Slf4j
 @Component
 public class EventValidationClient {
 
-    private final RestClient restClient;
+    private final Downstream ticketService;
 
-    public EventValidationClient(ClientProperties properties) {
+    public EventValidationClient(ClientProperties properties,
+                                 CircuitBreakerRegistry circuitBreakers) {
         ClientProperties.TicketService config = properties.getTicketService();
-
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(config.getConnectTimeoutMs()))
-                .setResponseTimeout(Timeout.ofMilliseconds(config.getReadTimeoutMs()))
-                .build();
-
-        var httpClient = HttpClientBuilder.create()
-                .setDefaultRequestConfig(requestConfig)
-                .build();
-
-        this.restClient = RestClient.builder()
-                .baseUrl(config.getUrl())
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient))
-                .build();
+        this.ticketService = new Downstream("ticket-service", config.getUrl(),
+                config.getConnectTimeoutMs(), config.getReadTimeoutMs(),
+                circuitBreakers);
     }
 
     /**
@@ -49,10 +39,10 @@ public class EventValidationClient {
      */
     public boolean isEventOpenForSales(String eventId) {
         try {
-            EventSummary summary = restClient.get()
+            EventSummary summary = ticketService.call(rc -> rc.get()
                     .uri("/internal/events/{eventId}/status", eventId)
                     .retrieve()
-                    .body(EventSummary.class);
+                    .body(EventSummary.class));
             if (summary == null) {
                 log.warn("Null response from ticket-service for eventId={}, failing open", eventId);
                 return true;
@@ -73,10 +63,10 @@ public class EventValidationClient {
      */
     public BigDecimal getTicketFacePrice(String ticketId) {
         try {
-            TicketSummary summary = restClient.get()
+            TicketSummary summary = ticketService.call(rc -> rc.get()
                     .uri("/api/tickets/{ticketId}", ticketId)
                     .retrieve()
-                    .body(TicketSummary.class);
+                    .body(TicketSummary.class));
             if (summary == null || summary.getFacePrice() == null) {
                 throw new IllegalStateException("Invalid ticket response for ticketId=" + ticketId);
             }

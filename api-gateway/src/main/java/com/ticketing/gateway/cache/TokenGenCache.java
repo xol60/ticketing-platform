@@ -1,5 +1,6 @@
 package com.ticketing.gateway.cache;
 
+import com.ticketing.gateway.config.SecurityRedis;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
 import org.springframework.stereotype.Component;
@@ -19,7 +20,8 @@ import java.util.Map;
  *   (Compare: the token L1 cache has a 30 s TTL because revocation lag there is
  *    acceptable; here we tighten it because a stolen token could be active.)
  *
- * Layer 2 — Redis key "token_gen:{userId}", written by auth-service.
+ * Layer 2 — Redis key "token_gen:{userId}", written by auth-service, in the
+ *   security Redis ({@link SecurityRedis}), which never evicts.
  *   Missing key → generation 0 (no security event has ever fired for this user).
  */
 @Slf4j
@@ -37,8 +39,8 @@ public class TokenGenCache {
 
     private final ReactiveStringRedisTemplate stringTemplate;
 
-    public TokenGenCache(ReactiveStringRedisTemplate stringTemplate) {
-        this.stringTemplate = stringTemplate;
+    public TokenGenCache(SecurityRedis securityRedis) {
+        this.stringTemplate = securityRedis.template();
     }
 
     /**

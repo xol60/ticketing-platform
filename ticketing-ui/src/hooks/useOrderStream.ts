@@ -10,9 +10,11 @@ export function useOrderStream(orderId: string | null, onUpdate: (event: StreamE
   useEffect(() => {
     if (!orderId) return;
 
-    const token = localStorage.getItem('accessToken');
-    const url = `/api/orders/${orderId}/stream${token ? `?token=${token}` : ''}`;
-    const es = new EventSource(url);
+    // No token in the URL: it would land in nginx's access log. EventSource
+    // sends the access_token cookie by itself on the same origin. If that
+    // cookie has expired, the stream gets a 401 and onerror closes it; the
+    // page's next API call refreshes the session.
+    const es = new EventSource(`/api/orders/${orderId}/stream`);
     esRef.current = es;
 
     es.onopen = () => setConnected(true);

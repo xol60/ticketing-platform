@@ -1023,15 +1023,18 @@ catches the "5,000 distinct tickets, each viewed once" case LFU misses.
 ```
 GET /api/tickets/events/{id}/tickets
    ↓
-ticket-service: INCR event-views:{id}  +  EXPIRE = 60s   (rolling window)
+ticket-service (EventViewCounter):
+   INCR event-views:{id}:{epochSecond/10}  +  EXPIRE 80s   (one 10 s bucket)
+   first view in the bucket → ZADD hotness:viewed-events {now} {id}
 
 EventHotnessWatchdog (every 10s, in ticket-service):
-   SCAN event-views:*  →  MGET all counters
-   count ≥ 50  AND not currently HOT  →  SET event-hot:{id} EX 120
-                                          publish hot=true to Kafka
-   count ≤ 20  AND currently HOT       →  DEL event-hot:{id}
-                                          publish hot=false
-   (else)                              →  refresh event-hot TTL
+   candidates = hotness:viewed-events (recent)  ∪  hotness:hot-events (HOT now)
+   rate       = MGET the last 6 complete buckets, summed   (views in last 60 s)
+   rate ≥ 50  AND not HOT  →  SADD hot-events; only the pod that got 1:
+                              SET event-hot:{id} EX 120, publish hot=true
+   rate ≤ 20  AND HOT      →  SREM hot-events; only the pod that got 1:
+                              DEL event-hot:{id}, publish hot=false
+   HOT otherwise           →  SET event-hot:{id} EX 120 (renew / restore)
 
 Kafka: event.hotness.changed (transitions only — minimal traffic)
    ↓
@@ -1040,7 +1043,9 @@ order-service: EventHotnessConsumer  →  log transition  (v1: log-only)
 
 **Hysteresis (enter > exit) prevents flapping** when traffic hovers near the
 threshold; **120s safety TTL** on the HOT flag means a dead watchdog
-can't leave events stuck hot forever.
+can't leave events stuck hot forever. HOT events are always re-evaluated, so
+an event whose views stop is demoted with a `hot=false` message. The event
+detail page refetches every 15 s, so one open tab counts 4 views/min.
 
 Tunable in `application.yml` without rebuild:
 
@@ -1048,7 +1053,8 @@ Tunable in `application.yml` without rebuild:
 | ---- | ------- | ------- |
 | `hotness.enter-threshold` | 50 views/min | Cross going up → HOT |
 | `hotness.exit-threshold`  | 20 views/min | Cross going down → not-HOT |
-| `hotness.window-seconds`  | 60           | Rolling window (also Redis TTL on counter) |
+| `hotness.window-seconds`  | 60           | Views are counted over this window |
+| `hotness.bucket-seconds`  | 10           | Counter granularity; the window must be a multiple |
 | `hotness.tick-seconds`    | 10           | Watchdog evaluation cadence |
 | `hotness.flag-ttl-seconds`| 120          | Safety expiry on the HOT flag |
 

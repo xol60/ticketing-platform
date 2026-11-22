@@ -87,6 +87,9 @@ services:
       SPRING_PROFILES_ACTIVE: docker
       LOGGING_LEVEL_ROOT: WARN
       LOGGING_LEVEL_COM_TICKETING: INFO
+      # Overrides the base file's "false". Requires https in front of nginx:
+      # over plain http the browser never sends the refresh cookie back.
+      AUTH_COOKIE_SECURE: "true"
       JAVA_OPTS: >-
         -XX:+UseContainerSupport
         -XX:MaxRAMPercentage=75.0

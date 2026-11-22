@@ -63,8 +63,24 @@ auth:
     refresh-token-expiry-seconds: 604800
     issuer: ticketing-platform
   token:
-    max-refresh-tokens-per-user: 5
     revocation-ttl-seconds: 86400
+    reuse-grace-seconds: 60
+  # Both tokens travel only in HttpOnly cookies, never in a response body.
+  cookie:
+    refresh-name: refresh_token
+    refresh-path: /api/auth
+    access-name: access_token   # must match gateway.jwt.cookie-name
+    access-path: /api
+    secure: ${AUTH_COOKIE_SECURE:true}
+    same-site: Strict
+
+# ── Security Redis ─────────────────────────────────────────────────────────────
+# token_gen:{userId} and revoked:token:* live here, not in spring.data.redis (a
+# cache that may evict). See com.ticketing.auth.config.SecurityRedis.
+# Outside Docker both default to the same local Redis — fine for development.
+security-redis:
+  host: ${REDIS_SECURITY_HOST:localhost}
+  port: ${REDIS_SECURITY_PORT:6379}
 
 # ── Actuator ──────────────────────────────────────────────────────────────────
 management:

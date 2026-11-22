@@ -5,65 +5,68 @@ import com.ticketing.ticket.kafka.EventHotnessPublisher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.data.redis.core.Cursor;
-import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
- * Background tick that promotes / demotes events between HOT and not-HOT
- * based on a rolling-window Redis view counter.
+ * Every {@code tickSeconds}, marks events HOT or not HOT from their views
+ * over the last {@code windowSeconds}, and publishes each change.
  *
- * <h3>How it works</h3>
- * <ul>
- *   <li>Every event detail page hit does
- *       {@code INCR event-views:{eventId}} + {@code EXPIRE … = windowSeconds}
- *       (done in {@code TicketService.listAvailableTicketsByEvent}).
- *   <li>Every {@code tickSeconds} this watchdog SCANs all
- *       {@code event-views:*} keys and reads their counts.
- *   <li>If count ≥ {@code enterThreshold} and the event is not currently
- *       flagged HOT → SET {@code event-hot:{eventId}} with TTL =
- *       {@code flagTtlSeconds}, publish {@code hot=true}.
- *   <li>If count ≤ {@code exitThreshold} and the event IS flagged HOT →
- *       DEL the flag, publish {@code hot=false}.
- * </ul>
+ * <h3>One tick</h3>
+ * <ol>
+ *   <li><b>Candidates</b>: events viewed recently
+ *       ({@code hotness:viewed-events}) plus events currently HOT
+ *       ({@code hotness:hot-events}). HOT events are always included, so an
+ *       event whose views stop entirely is still evaluated and demoted.
+ *   <li><b>Rate</b>: the last {@code windowSeconds / bucketSeconds} complete
+ *       buckets of each candidate, read with MGET and added up. The bucket in
+ *       progress is skipped because it covers only part of its time.
+ *   <li><b>Transition</b>, with hysteresis (enter &gt; exit):
+ *     <ul>
+ *       <li>not HOT and rate ≥ enter → SADD, set the flag, publish hot=true;
+ *       <li>HOT and rate ≤ exit → SREM, delete the flag, publish hot=false;
+ *       <li>HOT otherwise → set the flag again, which renews its TTL and
+ *           restores it if it lapsed.
+ *     </ul>
+ * </ol>
  *
- * <p>Hysteresis (enter &gt; exit) prevents flapping when traffic hovers near
- * the threshold. The TTL on the HOT flag is a safety net — if this watchdog
- * dies, every flag self-expires within {@code flagTtlSeconds}.
+ * <h3>Several pods</h3>
+ * Every ticket-service pod runs this tick against the same Redis. SADD and
+ * SREM return 1 only to the caller that actually changed the set, so only
+ * that pod publishes; the others get 0 and skip.
  *
- * <h3>Multi-pod story</h3>
- * The counter and the flag both live in Redis, so all ticket-service pods
- * observe the same state. If multiple ticket-service pods race to write the
- * flag, the last writer wins — harmless because the value (presence) is
- * identical and the publish dedupes via the Kafka consumer's idempotent
- * downstream effect (log a transition).
- *
- * <p>To avoid TWO pods publishing the same transition, we only publish when
- * the local "is currently hot" judgment differs from the prior state read
- * from Redis. A simultaneous double-publish is rare (10 s tick + millisecond
- * Redis race window) and idempotent at the consumer.
+ * <h3>Failures</h3>
+ * A Redis error aborts the whole tick. It is never read as "zero views",
+ * which would demote every HOT event at once. If the watchdog stops, the
+ * flag TTL makes readers stop seeing HOT within {@code flagTtlSeconds}.
+ * When it comes back, {@code hotness:hot-events} still lists those events,
+ * so they are demoted with a hot=false message instead of being dropped
+ * silently.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class EventHotnessWatchdog {
 
-    private static final String VIEWS_PREFIX = "event-views:";
-    private static final String HOT_PREFIX   = "event-hot:";
-    /** Cap the SCAN batch so a degenerate run on a huge Redis doesn't stall the tick. */
-    private static final int    SCAN_BATCH   = 256;
-    /** Cap on events considered per tick — protects the watchdog under unusually high cardinality. */
-    private static final int    MAX_KEYS_PER_TICK = 5_000;
+    /** Most recently viewed events evaluated per tick. HOT events are evaluated on top of this. */
+    private static final int MAX_VIEWED_PER_TICK = 5_000;
+    /** Keys per MGET, so one tick never sends a single huge command. */
+    private static final int MGET_BATCH = 1_000;
 
-    private final StringRedisTemplate    redisTemplate;
-    private final EventHotnessPublisher  publisher;
-    private final HotnessProperties      props;
+    private final StringRedisTemplate   redisTemplate;
+    private final EventHotnessPublisher publisher;
+    private final HotnessProperties     props;
 
     /** Disabled in tests where the @Scheduled tick is noise. */
     @Value("${hotness.watchdog-enabled:true}")
@@ -72,64 +75,112 @@ public class EventHotnessWatchdog {
     @Scheduled(fixedDelayString = "${hotness.tick-seconds:10}000")
     public void tick() {
         if (!watchdogEnabled) return;
-
-        // ── 1. Collect view-counter keys via SCAN (NOT KEYS — non-blocking) ──
-        List<String> keys = new ArrayList<>();
-        try (Cursor<String> cursor = redisTemplate.scan(
-                ScanOptions.scanOptions().match(VIEWS_PREFIX + "*").count(SCAN_BATCH).build())) {
-            while (cursor.hasNext() && keys.size() < MAX_KEYS_PER_TICK) {
-                keys.add(cursor.next());
-            }
+        try {
+            evaluate(Instant.now());
         } catch (Exception e) {
-            log.warn("HotnessWatchdog: Redis SCAN failed: {}", e.getMessage());
-            return;
+            log.warn("HotnessWatchdog: tick skipped: {}", e.getMessage());
         }
-        if (keys.isEmpty()) return;
+    }
 
-        // ── 2. Bulk-read counters via MGET (one Redis round-trip instead of N) ──
-        List<String> values = redisTemplate.opsForValue().multiGet(keys);
-        if (values == null) return;
+    void evaluate(Instant now) {
+        long second = now.getEpochSecond();
 
+        // ── 1. Candidates ────────────────────────────────────────────────────
+        // An event registered before this cutoff has no bucket left in the
+        // window, so it can no longer add a view: drop it from the index.
+        redisTemplate.opsForZSet().removeRangeByScore(HotnessKeys.VIEWED_EVENTS,
+                0, second - props.getWindowSeconds() - props.getBucketSeconds());
+        Set<String> viewed = redisTemplate.opsForZSet()
+                .reverseRange(HotnessKeys.VIEWED_EVENTS, 0, MAX_VIEWED_PER_TICK - 1);
+        Set<String> hot = redisTemplate.opsForSet().members(HotnessKeys.HOT_EVENTS);
+        if (viewed == null || hot == null) {
+            throw new IllegalStateException("Redis returned no reply");
+        }
+
+        Set<String> candidates = new LinkedHashSet<>(hot);
+        candidates.addAll(viewed);
+        if (candidates.isEmpty()) return;
+
+        // ── 2. Views per minute ──────────────────────────────────────────────
+        Map<String, Long> rates = viewsPerMinute(candidates, second);
+
+        // ── 3. Transitions ───────────────────────────────────────────────────
+        Duration flagTtl = Duration.ofSeconds(props.getFlagTtlSeconds());
         int promoted = 0, demoted = 0;
-        for (int i = 0; i < keys.size(); i++) {
-            String key   = keys.get(i);
-            String value = values.get(i);
-            if (value == null) continue;   // expired between SCAN and MGET
+        for (String eventId : candidates) {
+            long    rate   = rates.get(eventId);
+            boolean wasHot = hot.contains(eventId);
 
-            long count;
-            try {
-                count = Long.parseLong(value);
-            } catch (NumberFormatException e) {
-                log.warn("HotnessWatchdog: non-numeric value for key={}: {}", key, value);
-                continue;
-            }
-
-            String eventId = key.substring(VIEWS_PREFIX.length());
-            String hotKey  = HOT_PREFIX + eventId;
-            boolean currentlyHot = Boolean.TRUE.equals(redisTemplate.hasKey(hotKey));
-
-            // ── Promotion: count crossed enter threshold while not hot ──
-            if (count >= props.getEnterThreshold() && !currentlyHot) {
-                redisTemplate.opsForValue().set(hotKey, "1",
-                        Duration.ofSeconds(props.getFlagTtlSeconds()));
-                publisher.publishTransition(eventId, true, count);
-                promoted++;
-            }
-            // ── Demotion: count fell below exit threshold while hot ──
-            else if (count <= props.getExitThreshold() && currentlyHot) {
-                redisTemplate.delete(hotKey);
-                publisher.publishTransition(eventId, false, count);
-                demoted++;
-            }
-            // ── Stay hot: refresh TTL so a still-hot event doesn't drop on TTL ──
-            else if (count >= props.getExitThreshold() && currentlyHot) {
-                redisTemplate.expire(hotKey, Duration.ofSeconds(props.getFlagTtlSeconds()));
+            if (!wasHot && rate >= props.getEnterThreshold()) {
+                if (changed(redisTemplate.opsForSet().add(HotnessKeys.HOT_EVENTS, eventId))) {
+                    redisTemplate.opsForValue().set(HotnessKeys.hotFlag(eventId), "1", flagTtl);
+                    publisher.publishTransition(eventId, true, rate);
+                    promoted++;
+                }
+            } else if (wasHot && rate <= props.getExitThreshold()) {
+                if (changed(redisTemplate.opsForSet().remove(HotnessKeys.HOT_EVENTS, eventId))) {
+                    redisTemplate.delete(HotnessKeys.hotFlag(eventId));
+                    publisher.publishTransition(eventId, false, rate);
+                    demoted++;
+                }
+            } else if (wasHot) {
+                redisTemplate.opsForValue().set(HotnessKeys.hotFlag(eventId), "1", flagTtl);
             }
         }
 
         if (promoted > 0 || demoted > 0) {
-            log.info("HotnessWatchdog tick: {} keys scanned, {} promoted, {} demoted",
-                    keys.size(), promoted, demoted);
+            log.info("HotnessWatchdog tick: {} events evaluated, {} promoted, {} demoted",
+                    candidates.size(), promoted, demoted);
         }
+    }
+
+    /** Views in the last complete window, scaled to one minute. */
+    private Map<String, Long> viewsPerMinute(Collection<String> eventIds, long second) {
+        int  bucketSeconds = props.getBucketSeconds();
+        int  buckets       = props.getWindowSeconds() / bucketSeconds;
+        long current       = HotnessKeys.bucketOf(second, bucketSeconds);
+
+        List<String> ids  = new ArrayList<>(eventIds);
+        List<String> keys = new ArrayList<>(ids.size() * buckets);
+        for (String id : ids) {
+            for (long b = current - buckets; b < current; b++) {
+                keys.add(HotnessKeys.viewCount(id, b));
+            }
+        }
+
+        List<String> values = new ArrayList<>(keys.size());
+        for (int from = 0; from < keys.size(); from += MGET_BATCH) {
+            List<String> part = redisTemplate.opsForValue()
+                    .multiGet(keys.subList(from, Math.min(from + MGET_BATCH, keys.size())));
+            if (part == null) {
+                throw new IllegalStateException("Redis MGET returned no reply");
+            }
+            values.addAll(part);
+        }
+
+        Map<String, Long> rates = new HashMap<>();
+        for (int i = 0; i < ids.size(); i++) {
+            long views = 0;
+            for (int j = 0; j < buckets; j++) {
+                views += parseCount(values.get(i * buckets + j));
+            }
+            rates.put(ids.get(i), views * 60 / props.getWindowSeconds());
+        }
+        return rates;
+    }
+
+    private static long parseCount(String value) {
+        if (value == null) return 0;   // no view in that bucket
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            log.warn("HotnessWatchdog: non-numeric view count: {}", value);
+            return 0;
+        }
+    }
+
+    /** SADD / SREM reply: 1 means this call changed the set. */
+    private static boolean changed(Long reply) {
+        return reply != null && reply == 1L;
     }
 }

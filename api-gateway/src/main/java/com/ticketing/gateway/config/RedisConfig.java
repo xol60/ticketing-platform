@@ -18,6 +18,8 @@ public class RedisConfig {
 
     // Connection factory comes from Spring Boot auto-config (reads spring.data.redis.*)
     // — no need to define our own LettuceConnectionFactory here.
+    // This is the main Redis, a cache. Security state lives in a second instance,
+    // reached only through SecurityRedis — never through a bean defined here.
 
     @Bean
     public ReactiveStringRedisTemplate reactiveStringRedisTemplate(

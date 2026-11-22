@@ -1,45 +1,46 @@
 package com.ticketing.auth.service;
 
-import com.ticketing.auth.config.AuthProperties;
 import com.ticketing.auth.domain.model.RefreshToken;
+import com.ticketing.auth.domain.model.RefreshToken.RevokeReason;
 import com.ticketing.auth.domain.model.User;
 import com.ticketing.auth.domain.repository.RefreshTokenRepository;
 import com.ticketing.auth.domain.repository.UserRepository;
 import com.ticketing.auth.dto.request.LoginRequest;
-import com.ticketing.auth.dto.request.RefreshRequest;
 import com.ticketing.auth.dto.request.RegisterRequest;
 import com.ticketing.auth.dto.response.AuthResponse;
 import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.exception.AuthException;
 import com.ticketing.auth.kafka.SecurityEventProducer;
 import com.ticketing.auth.security.JwtTokenService;
+import com.ticketing.auth.security.RefreshGraceStore;
+import com.ticketing.auth.security.TokenGenerationStore;
 import com.ticketing.auth.security.TokenRevocationStore;
 import com.ticketing.common.events.SecurityAlertEvent;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Instant;
-import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class AuthService {
 
-    private static final String TOKEN_GEN_PREFIX = "token_gen:";
-
     private final UserRepository         userRepository;
     private final RefreshTokenRepository refreshTokenRepository;
     private final JwtTokenService        jwtTokenService;
     private final TokenRevocationStore   revocationStore;
     private final PasswordEncoder        passwordEncoder;
-    private final AuthProperties         properties;
-    private final StringRedisTemplate    stringRedisTemplate;
+    private final TokenGenerationStore   tokenGenerations;
     private final SecurityEventProducer  securityEventProducer;
+    private final RefreshGraceStore      graceStore;
 
     // ── Register ──────────────────────────────────────────────────────────────
 
@@ -71,7 +72,7 @@ public class AuthService {
     // ── Login ─────────────────────────────────────────────────────────────────
 
     @Transactional
-    public AuthResponse login(LoginRequest request, String ipAddress, String deviceInfo) {
+    public IssuedTokens login(LoginRequest request, String ipAddress, String deviceInfo) {
         // Find by email or username
         User user = userRepository.findByEmail(request.getEmailOrUsername())
                 .or(() -> userRepository.findByUsername(request.getEmailOrUsername()))
@@ -92,78 +93,198 @@ public class AuthService {
         user.recordSuccessfulLogin();
         userRepository.save(user);
 
-        return issueTokenPair(user, ipAddress, deviceInfo);
+        // A login starts a new device session: a new family.
+        Minted refresh = mintRefreshToken(user, UUID.randomUUID().toString(), ipAddress, deviceInfo);
+        return issue(user, refresh.raw());
     }
 
     // ── Refresh ───────────────────────────────────────────────────────────────
 
-    @Transactional
-    public AuthResponse refresh(RefreshRequest request, String ipAddress, String deviceInfo) {
-        String tokenHash = jwtTokenService.hashRefreshToken(request.getRefreshToken());
+    /**
+     * Exchanges a refresh token for a new access token and, normally, a new
+     * refresh token.
+     *
+     * <p><b>Locking.</b> Two requests carrying the same token used to both read
+     * it as valid before either wrote, and both rotate it. Now every refresh,
+     * logout and logout-all of a user first locks that user's row, so they run
+     * one at a time, and the token is read only after the lock is held: the
+     * second request sees what the first committed. Locking the token row alone
+     * would not do: logout-all revokes with one UPDATE, and an UPDATE cannot see
+     * a successor row that a concurrent refresh inserts after it started.
+     *
+     * <p><b>noRollbackFor.</b> Detecting reuse writes revocations and then fails
+     * the request. Without this, the 401 would roll the revocations back.
+     */
+    @Transactional(noRollbackFor = AuthException.class)
+    public IssuedTokens refresh(String rawRefreshToken, String ipAddress, String deviceInfo) {
+        if (rawRefreshToken == null || rawRefreshToken.isBlank()) {
+            throw AuthException.tokenInvalid("Refresh token missing");
+        }
+        String tokenHash = jwtTokenService.hashRefreshToken(rawRefreshToken);
 
-        RefreshToken stored = refreshTokenRepository.findByTokenHash(tokenHash)
+        // 1. Find the owner without loading the token entity (see the repository).
+        String userId = refreshTokenRepository.findUserIdByTokenHash(tokenHash)
                 .orElseThrow(() -> AuthException.tokenInvalid("Refresh token not found"));
 
-        if (!stored.isValid()) {
-            if (stored.isRevoked()) {
-                // A previously rotated token was presented again — strong signal of token theft.
-                // Nuclear option: increment generation counter to invalidate ALL active access
-                // tokens for this user immediately, then revoke all refresh tokens.
-                String userId = stored.getUser().getId();
-                log.warn("Refresh token reuse detected userId={} ip={}", userId, ipAddress);
+        // 2. Wait for any refresh, logout or logout-all of this user to commit.
+        User user = userRepository.lockById(userId)
+                .orElseThrow(() -> AuthException.tokenInvalid("Refresh token not found"));
 
-                stringRedisTemplate.opsForValue().increment(TOKEN_GEN_PREFIX + userId);
-                refreshTokenRepository.revokeAllForUser(userId, Instant.now());
+        // 3. Read the token now, under the lock: the state is current.
+        RefreshToken presented = refreshTokenRepository.findByTokenHashForUpdate(tokenHash)
+                .orElseThrow(() -> AuthException.tokenInvalid("Refresh token not found"));
 
-                securityEventProducer.publishAlert(new SecurityAlertEvent(
-                        null,
-                        userId,
-                        stored.getUser().getEmail(),
-                        "REFRESH_TOKEN_REUSE",
-                        ipAddress,
-                        deviceInfo
-                ));
-            }
-            throw AuthException.tokenInvalid("Refresh token is invalid or expired");
+        if (!user.isEnabled()) {
+            throw AuthException.accountDisabled();
+        }
+        if (presented.isExpired()) {
+            throw AuthException.tokenInvalid("Refresh token expired");
+        }
+        if (!presented.isRevoked()) {
+            return rotate(presented, tokenHash, user, ipAddress, deviceInfo);
+        }
+        return handleRevoked(presented, tokenHash, user, ipAddress, deviceInfo);
+    }
+
+    /** The normal case: the presented token is valid. It is retired and a successor takes its place. */
+    private IssuedTokens rotate(RefreshToken presented, String presentedHash, User user,
+                                String ipAddress, String deviceInfo) {
+        Minted successor = mintRefreshToken(user, presented.getFamilyId(), ipAddress, deviceInfo);
+
+        // presented is a managed entity: these changes are written at commit.
+        presented.revoke(RevokeReason.ROTATED);
+        presented.setReplacedById(successor.row().getId());
+
+        graceStore.remember(presentedHash, successor.raw());
+        log.info("Token refreshed userId={}", user.getId());
+        return issue(user, successor.raw());
+    }
+
+    /**
+     * The presented token was already revoked. Its revoke reason, and the state
+     * of the token it was rotated into, tell an honest retry from a second holder.
+     */
+    private IssuedTokens handleRevoked(RefreshToken presented, String presentedHash, User user,
+                                       String ipAddress, String deviceInfo) {
+        RevokeReason reason = presented.getRevokeReason();
+
+        if (reason == RevokeReason.SUPERSEDED) {
+            // A replacement was issued to whoever presented this token's
+            // predecessor; now this token shows up too. Two holders.
+            throw reuseDetected(presented, user, ipAddress, deviceInfo);
+        }
+        if (reason != RevokeReason.ROTATED) {
+            // LOGOUT, LOGOUT_ALL, REUSE_DETECTED, or revoked before reasons were
+            // recorded: the session is over, but nothing suggests theft.
+            throw AuthException.tokenInvalid("Refresh token is no longer valid");
         }
 
-        // Rotate: revoke old token, issue new pair
-        stored.revoke();
-        refreshTokenRepository.save(stored);
+        RefreshToken successor = Optional.ofNullable(presented.getReplacedById())
+                .flatMap(refreshTokenRepository::findById)
+                .orElse(null);
+        if (successor == null || successor.isExpired()) {
+            throw AuthException.tokenInvalid("Refresh token is no longer valid");
+        }
 
-        User user = stored.getUser();
-        log.info("Token refreshed userId={}", user.getId());
+        if (successor.isValid()) {
+            // The successor has never been used. Either another tab refreshed a
+            // moment ago, or this device never received the successor.
+            Optional<String> sameSuccessor = graceStore.successorOf(presentedHash)
+                    .filter(raw -> jwtTokenService.hashRefreshToken(raw)
+                            .equals(successor.getTokenHash()));
+            if (sameSuccessor.isPresent()) {
+                log.info("Rotated token presented within grace window userId={}", user.getId());
+                return issue(user, sameSuccessor.get());
+            }
+            return supersede(presented, presentedHash, successor, user, ipAddress, deviceInfo);
+        }
 
-        return issueTokenPair(user, ipAddress, deviceInfo);
+        if (successor.getRevokeReason() == RevokeReason.ROTATED
+                || successor.getRevokeReason() == RevokeReason.SUPERSEDED) {
+            // The successor has been used: someone else is carrying this session forward.
+            throw reuseDetected(presented, user, ipAddress, deviceInfo);
+        }
+        // The successor ended by logout or an earlier detection.
+        throw AuthException.tokenInvalid("Refresh token is no longer valid");
+    }
+
+    /**
+     * The device lost the response that carried its successor, and the grace
+     * window has passed. The unused successor is retired and a replacement goes
+     * to the presenter. Safe because the successor provably never reached
+     * anyone who used it; if it did reach a thief, the thief's next refresh
+     * presents a SUPERSEDED token and is caught.
+     */
+    private IssuedTokens supersede(RefreshToken presented, String presentedHash,
+                                   RefreshToken unusedSuccessor, User user,
+                                   String ipAddress, String deviceInfo) {
+        unusedSuccessor.revoke(RevokeReason.SUPERSEDED);
+        Minted replacement = mintRefreshToken(user, presented.getFamilyId(), ipAddress, deviceInfo);
+        presented.setReplacedById(replacement.row().getId());
+
+        graceStore.remember(presentedHash, replacement.raw());
+        log.info("Unused successor superseded userId={} family={}", user.getId(), presented.getFamilyId());
+        return issue(user, replacement.raw());
+    }
+
+    /**
+     * Two holders of one session. Revokes that session's family only: the
+     * user's other devices keep their refresh tokens. Bumping the generation
+     * kills every access token of the user; the other devices just refresh.
+     */
+    private AuthException reuseDetected(RefreshToken presented, User user,
+                                        String ipAddress, String deviceInfo) {
+        String userId   = user.getId();
+        String email    = user.getEmail();
+        String familyId = presented.getFamilyId();
+        log.warn("Refresh token reuse detected userId={} family={} ip={}", userId, familyId, ipAddress);
+
+        // Clears the persistence context: only the values read above are used after this.
+        refreshTokenRepository.revokeFamily(familyId, RevokeReason.REUSE_DETECTED, Instant.now());
+        bumpGeneration(userId);
+        afterCommit(() -> securityEventProducer.publishAlert(new SecurityAlertEvent(
+                null, userId, email, "REFRESH_TOKEN_REUSE", ipAddress, deviceInfo)));
+
+        return AuthException.tokenInvalid("Refresh token is no longer valid");
     }
 
     // ── Logout ────────────────────────────────────────────────────────────────
 
+    /** Ends this device's session: its access token now, its whole refresh family. */
     @Transactional
-    public void logout(String userId, String accessToken, String refreshToken) {
-        // Revoke access token in Redis (API Gateway checks this on cold path)
+    public void logout(String userId, String accessToken, String rawRefreshToken) {
+        // Revoke access token in Redis (API Gateway checks this on cold path).
+        // Through the gateway this is always null: the gateway removes the JWT
+        // (header and cookie) before forwarding, and writes the same revocation
+        // mark itself after logout. It matters only for a direct internal call.
         if (accessToken != null) {
             String hash = jwtTokenService.hashAccessToken(accessToken);
             revocationStore.revoke(hash, jwtTokenService.accessTokenExpirySeconds());
         }
 
-        // Revoke specific refresh token if provided
-        if (refreshToken != null) {
-            String hash = jwtTokenService.hashRefreshToken(refreshToken);
-            refreshTokenRepository.findByTokenHash(hash)
-                    .ifPresent(rt -> {
-                        rt.revoke();
-                        refreshTokenRepository.save(rt);
-                    });
+        if (rawRefreshToken != null && !rawRefreshToken.isBlank()) {
+            // Same lock as refresh: a refresh in flight finishes first, and its
+            // successor is then revoked with the rest of the family.
+            userRepository.lockById(userId);
+            String hash = jwtTokenService.hashRefreshToken(rawRefreshToken);
+            refreshTokenRepository.findByTokenHashForUpdate(hash)
+                    .filter(rt -> rt.getUser().getId().equals(userId))
+                    .ifPresent(rt -> refreshTokenRepository.revokeFamily(
+                            rt.getFamilyId(), RevokeReason.LOGOUT, Instant.now()));
         }
 
         log.info("User logged out userId={}", userId);
     }
 
+    /** Ends every session of the user: every refresh token, and every access token through the generation. */
     @Transactional
     public void logoutAll(String userId) {
-        // Revoke all refresh tokens for this user
-        int revoked = refreshTokenRepository.revokeAllForUser(userId, Instant.now());
+        // Under the lock no refresh can be half done: its successor is either
+        // committed (and revoked below) or not yet created (and then refused).
+        userRepository.lockById(userId);
+        int revoked = refreshTokenRepository.revokeAllForUser(
+                userId, RevokeReason.LOGOUT_ALL, Instant.now());
+        bumpGeneration(userId);
         log.info("Revoked {} refresh tokens for userId={}", revoked, userId);
     }
 
@@ -178,55 +299,79 @@ public class AuthService {
 
     // ── Private helpers ───────────────────────────────────────────────────────
 
-    private AuthResponse issueTokenPair(User user, String ipAddress, String deviceInfo) {
-        // Enforce max active refresh tokens per user — evict oldest
-        evictOldestIfNeeded(user);
+    private record Minted(String raw, RefreshToken row) {}
 
-        // Read the current token generation counter so it can be embedded in the JWT.
-        // The gateway compares this claim against Redis on every request; incrementing
-        // the counter (on reuse detection) immediately invalidates all outstanding tokens.
-        String genStr = stringRedisTemplate.opsForValue().get(TOKEN_GEN_PREFIX + user.getId());
-        long currentGen = genStr != null ? Long.parseLong(genStr) : 0L;
-
-        String rawRefreshToken = jwtTokenService.generateRefreshToken();
-        String accessToken     = jwtTokenService.generateAccessToken(user, currentGen);
-
-        RefreshToken refreshToken = RefreshToken.builder()
-                .tokenHash(jwtTokenService.hashRefreshToken(rawRefreshToken))
+    private Minted mintRefreshToken(User user, String familyId, String ipAddress, String deviceInfo) {
+        // No cap on active sessions per user, on purpose (2026-11-21). The old cap
+        // evicted the oldest session on the 6th login; the evicted device's next
+        // refresh then read as token theft and logged the user out everywhere.
+        // Planned instead: warn on the 3rd, 4th and 5th active session, reject the
+        // 6th login outright. Rejecting never revokes a token, so it cannot trip
+        // reuse detection.
+        String raw = jwtTokenService.generateRefreshToken();
+        RefreshToken row = RefreshToken.builder()
+                .tokenHash(jwtTokenService.hashRefreshToken(raw))
                 .user(user)
-                .expiresAt(Instant.now().plusSeconds(
-                        jwtTokenService.refreshTokenExpirySeconds()))
+                .familyId(familyId)
+                .expiresAt(Instant.now().plusSeconds(jwtTokenService.refreshTokenExpirySeconds()))
                 .ipAddress(ipAddress)
                 .deviceInfo(deviceInfo)
                 .revoked(false)
                 .build();
+        // save() runs @PrePersist, which assigns the id the predecessor links to.
+        return new Minted(raw, refreshTokenRepository.save(row));
+    }
 
-        refreshTokenRepository.save(refreshToken);
-
-        return AuthResponse.builder()
-                .accessToken(accessToken)
-                .refreshToken(rawRefreshToken)
+    /** A fresh access token plus the given refresh token, ready for the controller. */
+    private IssuedTokens issue(User user, String rawRefreshToken) {
+        // The current generation goes into the JWT. The gateway compares it with
+        // Redis on every request; bumping the counter kills every token issued
+        // before. Read under the user lock on refresh, so a logout-all cannot
+        // slip between this read and the commit.
+        long currentGen = tokenGenerations.current(user.getId());
+        String accessToken = jwtTokenService.generateAccessToken(user, currentGen);
+        AuthResponse body = AuthResponse.builder()
                 .accessTokenExpiresIn(jwtTokenService.accessTokenExpirySeconds())
-                .tokenType("Bearer")
                 .userId(user.getId())
                 .username(user.getUsername())
                 .role(user.getRole().name())
                 .build();
+        return new IssuedTokens(body, accessToken, rawRefreshToken);
     }
 
-    private void evictOldestIfNeeded(User user) {
-        int max = properties.getToken().getMaxRefreshTokensPerUser();
-        List<RefreshToken> active = refreshTokenRepository
-                .findByUserIdOrderByCreatedAtAsc(user.getId());
+    /**
+     * Best effort: the database revocation is what ends the sessions. Without
+     * the bump, already-issued access tokens still live out their 15 minutes.
+     */
+    private void bumpGeneration(String userId) {
+        try {
+            tokenGenerations.increment(userId);
+        } catch (Exception e) {
+            log.error("token_gen not bumped userId={}: existing access tokens live until expiry", userId, e);
+        }
+    }
 
-        if (active.size() >= max) {
-            // Revoke oldest tokens until we're under the limit
-            active.stream()
-                  .limit(active.size() - max + 1)
-                  .forEach(rt -> {
-                      rt.revoke();
-                      refreshTokenRepository.save(rt);
-                  });
+    /**
+     * Runs once the transaction has committed, after the user lock is released,
+     * and only if the revocation it reports was actually saved.
+     */
+    private void afterCommit(Runnable action) {
+        Runnable guarded = () -> {
+            try {
+                action.run();
+            } catch (Exception e) {
+                log.error("After-commit action failed", e);
+            }
+        };
+        if (TransactionSynchronizationManager.isSynchronizationActive()) {
+            TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                @Override
+                public void afterCommit() {
+                    guarded.run();
+                }
+            });
+        } else {
+            guarded.run();
         }
     }
 

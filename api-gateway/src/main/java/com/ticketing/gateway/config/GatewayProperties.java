@@ -120,6 +120,12 @@ public class GatewayProperties {
         private String secret = "changeme";
         private long accessTokenExpirySeconds  = 900;   // 15 min
         private long refreshTokenExpirySeconds = 604800; // 7 days
+        /**
+         * HttpOnly cookie the browser sends the access token in. Must match
+         * auth.cookie.access-name in auth-service. An Authorization header,
+         * when present, is used instead (scripts, other non-browser clients).
+         */
+        private String cookieName = "access_token";
     }
 
     @Data

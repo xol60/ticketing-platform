@@ -8,6 +8,7 @@ volumes:
   postgres-master-data:
   postgres-slave-data:
   redis-data:
+  redis-security-data:
   kafka-data:
   elasticsearch-data:
   # Model weights, ~6.5 GB. Named so `docker compose down` keeps them — a
@@ -19,6 +20,18 @@ volumes:
 
 services:
 
+  # Restart policy: every long-running container has `restart: on-failure`.
+  #   - The Docker daemon restarts the container when its main process exits
+  #     with a non-zero code (crash, OOM kill = 137), with a growing delay
+  #     between attempts (100 ms, doubling) that resets once it stays up.
+  #   - `docker compose stop` / `docker stop` is not a failure: stays stopped.
+  #   - on-failure rather than unless-stopped: on a laptop, restarting Docker
+  #     should not bring all ~27 containers back by itself.
+  #   - It does NOT catch a container that is running but hung — Compose never
+  #     acts on `unhealthy`; that needs an orchestrator (Kubernetes liveness).
+  #   - kafka-init and ollama-init run once and exit; they get no policy, since
+  #     `depends_on: service_completed_successfully` reads their first exit.
+
   # ─────────────────────────────────────────────
   # INFRASTRUCTURE
   # ─────────────────────────────────────────────
@@ -29,6 +42,7 @@ services:
   postgres-master:
     image: pgvector/pgvector:pg16
     container_name: postgres-master
+    restart: on-failure
     environment:
       POSTGRES_USER: ticketing
       POSTGRES_PASSWORD: ticketing_secret
@@ -54,6 +68,7 @@ services:
   postgres-slave:
     image: pgvector/pgvector:pg16
     container_name: postgres-slave
+    restart: on-failure
     environment:
       PGDATA: /var/lib/postgresql/data
     volumes:
@@ -75,6 +90,7 @@ services:
   redis:
     image: redis:7.2-alpine
     container_name: redis
+    restart: on-failure
     command: redis-server /usr/local/etc/redis/redis.conf
     volumes:
       - redis-data:/data
@@ -88,9 +104,31 @@ services:
       timeout: 5s
       retries: 5
 
+  # Security state (token_gen, revoked:*) — must never be evicted, unlike the
+  # cache above. Own config, own volume, own memory ceiling: docker/redis/redis-security.conf.
+  redis-security:
+    image: redis:7.2-alpine
+    container_name: redis-security
+    restart: on-failure
+    command: redis-server /usr/local/etc/redis/redis.conf
+    volumes:
+      - redis-security-data:/data
+      - ./docker/redis/redis-security.conf:/usr/local/etc/redis/redis.conf:ro
+    # Above maxmemory (256mb): room for client buffers and the fork that
+    # rewrites the AOF, so the kernel never kills this one to make space.
+    mem_limit: 384m
+    networks:
+      - ticketing-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   kafka:
     image: confluentinc/cp-kafka:7.6.0
     container_name: kafka
+    restart: on-failure
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -159,6 +197,7 @@ services:
     profiles: ["ollama-container"]
     image: ollama/ollama:0.6.8
     container_name: ollama
+    restart: on-failure
     volumes:
       - ollama-models:/root/.ollama
     # ports: not exposed in base — agent-service reaches it via internal DNS
@@ -211,6 +250,7 @@ services:
   elasticsearch:
     image: docker.elastic.co/elasticsearch/elasticsearch:8.13.4
     container_name: elasticsearch
+    restart: on-failure
     environment:
       discovery.type:                                       single-node
       xpack.security.enabled:                               "false"
@@ -234,6 +274,7 @@ services:
   prometheus:
     image: prom/prometheus:v2.51.2
     container_name: prometheus
+    restart: on-failure
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -252,6 +293,7 @@ services:
   grafana:
     image: grafana/grafana:11.0.0
     container_name: grafana
+    restart: on-failure
     environment:
       GF_SECURITY_ADMIN_PASSWORD:      ${GF_SECURITY_ADMIN_PASSWORD:-admin}
       GF_USERS_ALLOW_SIGN_UP:          "false"
@@ -276,6 +318,7 @@ services:
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:v0.49.1
     container_name: cadvisor
+    restart: on-failure
     privileged: true
     volumes:
       - /:/rootfs:ro
@@ -294,6 +337,7 @@ services:
   kafka-exporter:
     image: danielqsj/kafka-exporter:v1.7.0
     container_name: kafka-exporter
+    restart: on-failure
     command:
       - --kafka.server=kafka:9092
     depends_on:
@@ -305,6 +349,7 @@ services:
   postgres-exporter:
     image: prometheuscommunity/postgres-exporter:v0.15.0
     container_name: postgres-exporter
+    restart: on-failure
     environment:
       DATA_SOURCE_NAME: "postgresql://ticketing:ticketing_secret@postgres-master:5432/ticketing?sslmode=disable"
       PG_EXPORTER_EXTEND_QUERY_PATH:   /queries.yaml
@@ -323,6 +368,7 @@ services:
   loki:
     image: grafana/loki:2.9.8
     container_name: loki
+    restart: on-failure
     command: ["-config.file=/etc/loki/loki-config.yml"]
     volumes:
       - ./docker/loki/loki-config.yml:/etc/loki/loki-config.yml:ro
@@ -333,6 +379,7 @@ services:
   promtail:
     image: grafana/promtail:2.9.8
     container_name: promtail
+    restart: on-failure
     command: ["-config.file=/etc/promtail/promtail-config.yml"]
     volumes:
       - ./docker/promtail/promtail-config.yml:/etc/promtail/promtail-config.yml:ro
@@ -353,6 +400,7 @@ services:
       context: ./ticketing-ui
       dockerfile: Dockerfile
     container_name: ticketing-ui
+    restart: on-failure
     networks:
       - ticketing-net
     healthcheck:
@@ -364,6 +412,7 @@ services:
   nginx:
     image: nginx:1.25-alpine
     container_name: nginx
+    restart: on-failure
     volumes:
       - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
@@ -383,10 +432,12 @@ services:
       context: .
       dockerfile: api-gateway/Dockerfile
     container_name: api-gateway
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_SECURITY_HOST: redis-security
       JWT_SECRET: ${JWT_SECRET:-changeme_use_a_real_secret_in_production_256bits}
       # TEMP: rate limiter disabled for bulk seeding / dev. Set to "true" (or
       # remove this line) and `docker compose up -d api-gateway` to re-enable.
@@ -394,6 +445,8 @@ services:
     # ports: not exposed in base — Nginx reaches gateway via internal DNS
     depends_on:
       redis:
+        condition: service_healthy
+      redis-security:
         condition: service_healthy
     networks:
       - ticketing-net
@@ -408,6 +461,7 @@ services:
       context: .
       dockerfile: auth-service/Dockerfile
     container_name: auth-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/auth_db
@@ -415,14 +469,20 @@ services:
       DB_USER: ticketing
       DB_PASSWORD: ticketing_secret
       REDIS_HOST: redis
+      REDIS_SECURITY_HOST: redis-security
       JWT_SECRET: ${JWT_SECRET:-changeme_use_a_real_secret_in_production_256bits}
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      # Local stack is plain http on :80. A Secure cookie is only sent over
+      # https, so the refresh cookie would never come back. Prod turns it on.
+      AUTH_COOKIE_SECURE: "false"
     depends_on:
       postgres-master:
         condition: service_healthy
       postgres-slave:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      redis-security:
         condition: service_healthy
       kafka-init:
         condition: service_completed_successfully
@@ -434,6 +494,7 @@ services:
       context: .
       dockerfile: ticket-service/Dockerfile
     container_name: ticket-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/ticket_db
@@ -459,6 +520,7 @@ services:
       context: .
       dockerfile: order-service/Dockerfile
     container_name: order-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/order_db
@@ -486,6 +548,7 @@ services:
       context: .
       dockerfile: saga-orchestrator/Dockerfile
     container_name: saga-orchestrator
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_URL: jdbc:postgresql://postgres-master:5432/saga_db
@@ -508,6 +571,7 @@ services:
       context: .
       dockerfile: pricing-service/Dockerfile
     container_name: pricing-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/pricing_db
@@ -534,6 +598,7 @@ services:
       context: .
       dockerfile: reservation-service/Dockerfile
     container_name: reservation-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/reservation_db
@@ -559,6 +624,7 @@ services:
       context: .
       dockerfile: payment-service/Dockerfile
     container_name: payment-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/payment_db
@@ -584,6 +650,7 @@ services:
       context: .
       dockerfile: secondary-market-service/Dockerfile
     container_name: secondary-market-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/secondary_market_db
@@ -610,6 +677,7 @@ services:
       context: .
       dockerfile: notification-service/Dockerfile
     container_name: notification-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE: docker
       DB_MASTER_URL: jdbc:postgresql://postgres-master:5432/notification_db
@@ -639,6 +707,7 @@ services:
       context: .
       dockerfile: search-service/Dockerfile
     container_name: search-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE:   docker
       ELASTICSEARCH_URL:        http://elasticsearch:9200
@@ -668,6 +737,7 @@ services:
       context: .
       dockerfile: agent-service/Dockerfile
     container_name: agent-service
+    restart: on-failure
     environment:
       SPRING_PROFILES_ACTIVE:   docker
       DB_URL:                   jdbc:postgresql://postgres-master:5432/agent_db

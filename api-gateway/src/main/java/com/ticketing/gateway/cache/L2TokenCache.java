@@ -14,25 +14,30 @@ import java.time.Duration;
  *
  * Characteristics:
  *  - ~1 ms network hop (vs 0 ms L1)
- *  - Shared state: revocation propagates immediately across pods
  *  - TTL = remaining JWT lifetime, so entries auto-expire with their tokens
  *  - On hit: writes back to L1 so next request from same pod is free
+ *
+ * It is only a cache, kept in the main Redis, which may evict or be down. Every
+ * failure here therefore reads as a miss and the request falls through to full
+ * JWT validation, instead of failing it. Revocation marks are not cache and are
+ * not kept here — see {@link com.ticketing.gateway.security.RevocationStore}.
  */
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class L2TokenCache {
 
-    private static final String REVOCATION_PREFIX = "revoked:";
-
     private final ReactiveRedisTemplate<String, TokenIdentity> tokenRedisTemplate;
-    private final ReactiveRedisTemplate<String, String>        stringTemplate;
 
     public Mono<TokenIdentity> get(String key) {
         return tokenRedisTemplate.opsForValue().get(key)
                 .doOnNext(v -> log.debug("L2 cache hit for key={}", key))
                 .switchIfEmpty(Mono.fromRunnable(() -> log.debug("L2 cache miss for key={}", key)))
-                .cast(TokenIdentity.class);
+                .cast(TokenIdentity.class)
+                .onErrorResume(e -> {
+                    log.warn("L2 cache read failed, treating as a miss: {}", e.toString());
+                    return Mono.empty();
+                });
     }
 
     public Mono<Boolean> put(String key, TokenIdentity identity) {
@@ -42,22 +47,21 @@ public class L2TokenCache {
         }
         return tokenRedisTemplate.opsForValue()
                 .set(key, identity, Duration.ofSeconds(ttl))
-                .doOnNext(ok -> log.debug("L2 cache stored key={} ttl={}s", key, ttl));
+                .doOnNext(ok -> log.debug("L2 cache stored key={} ttl={}s", key, ttl))
+                .onErrorResume(e -> {
+                    log.warn("L2 cache write failed, skipping: {}", e.toString());
+                    return Mono.just(false);
+                });
     }
 
     public Mono<Boolean> invalidate(String key) {
-        return tokenRedisTemplate.delete(key).map(count -> count > 0);
-    }
-
-    /** Mark a token as revoked — checked during cold-path JWT validation. */
-    public Mono<Boolean> revoke(String tokenKey, long ttlSeconds) {
-        String revKey = REVOCATION_PREFIX + tokenKey;
-        return stringTemplate.opsForValue()
-                .set(revKey, "1", Duration.ofSeconds(ttlSeconds))
-                .doOnNext(ok -> log.info("Token revoked, key={}", tokenKey));
-    }
-
-    public Mono<Boolean> isRevoked(String tokenKey) {
-        return stringTemplate.hasKey(REVOCATION_PREFIX + tokenKey);
+        return tokenRedisTemplate.delete(key)
+                .map(count -> count > 0)
+                .onErrorResume(e -> {
+                    // A stale entry may survive; TokenCacheService checks revocation
+                    // on every L2 hit, so a revoked token still cannot pass through it.
+                    log.warn("L2 cache evict failed: {}", e.toString());
+                    return Mono.just(false);
+                });
     }
 }

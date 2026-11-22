@@ -52,34 +52,45 @@ After login or registration, a 5-second "sticky master" window forces reads for 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | `POST` | `/api/auth/register` | No | Create new user account |
-| `POST` | `/api/auth/login` | No | Login, returns access + refresh tokens |
-| `POST` | `/api/auth/refresh` | No | Exchange refresh token for new pair |
-| `POST` | `/api/auth/logout` | Yes (access token) | Revoke current session |
-| `POST` | `/api/auth/logout-all` | Yes | Revoke all sessions for this user |
+| `POST` | `/api/auth/login` | No | Login; sets both token cookies |
+| `POST` | `/api/auth/refresh` | No (refresh cookie) | Rotate the refresh token; replaces both cookies |
+| `POST` | `/api/auth/logout` | Yes | Revoke this device's session; clears both cookies |
+| `POST` | `/api/auth/logout-all` | Yes | Revoke all sessions for this user; clears both cookies |
 | `GET` | `/api/auth/me` | Yes | Get current user profile |
+
+Tokens never appear in a response body. Both are HttpOnly, SameSite=Strict
+cookies: `access_token` (Path=/api, 15 min) and `refresh_token`
+(Path=/api/auth, 7 days). The gateway reads `access_token`, or an
+`Authorization: Bearer` header from non-browser clients, and removes the token
+before forwarding. Scripts get the token from curl's cookie jar
+(see `tests/stress-test.sh`). `AUTH_COOKIE_SECURE=false` only for local http.
 
 ---
 
 ## Normal Flow — Login
 
 ```
-POST /api/auth/login { email, password }
-  → Load user from DB (master)
-  → Verify bcrypt password
-  → Generate access token (15m) + refresh token (7d)
-  → Store refresh token in Redis with TTL
-  → Return { accessToken, refreshToken, userId, role }
+POST /api/auth/login { emailOrUsername, password }
+  → Load user from DB (master), verify bcrypt password
+  → New refresh-token family (one per device session)
+  → Store SHA-256 of the refresh token in refresh_tokens
+  → Set-Cookie: access_token (JWT, 15m) + refresh_token (opaque, 7d)
+  → Body: { userId, username, role, accessTokenExpiresIn }
 ```
 
 ## Normal Flow — Refresh
 
 ```
-POST /api/auth/refresh { refreshToken }
-  → Validate refresh token signature + expiry
-  → Check token not revoked in Redis
-  → Revoke old refresh token in Redis
-  → Issue new access + refresh token pair
-  → Return new { accessToken, refreshToken }
+POST /api/auth/refresh            (browser attaches the refresh_token cookie)
+  → Find the token's owner, lock the user row (SELECT … FOR UPDATE)
+  → Read the token under that lock
+  → Valid: revoke it (ROTATED), issue a successor in the same family
+  → Already ROTATED, successor unused: same successor (within 60 s) or a
+    replacement (SUPERSEDED) — a retry, not theft
+  → Successor already used, or token SUPERSEDED: theft — revoke the family,
+    bump token_gen, publish REFRESH_TOKEN_REUSE
+  → Revoked by logout: plain 401
+  → Set-Cookie: both tokens replaced
 ```
 
 ---

@@ -20,10 +20,14 @@ TIMEOUT_SECONDS=60
 
 # ── Login ───────────────────────────────────────────────────────────────────
 echo "🔑 Logging in..."
-LOGIN=$(curl -sf -X POST http://localhost/api/auth/login \
+# The access token comes back only as an HttpOnly cookie, never in the body:
+# read it from curl's cookie jar and send it as a Bearer header.
+COOKIE_JAR=$(mktemp)
+LOGIN=$(curl -sf -c "$COOKIE_JAR" -X POST http://localhost/api/auth/login \
   -H "Content-Type: application/json" \
   -d "{\"emailOrUsername\":\"$USER\",\"password\":\"$PASS\"}")
-TOKEN=$(echo "$LOGIN" | jq -r '.data.accessToken')
+TOKEN=$(awk '$6 == "access_token" { print $7 }' "$COOKIE_JAR")
+rm -f "$COOKIE_JAR"
 USER_ID=$(echo "$LOGIN" | jq -r '.data.userId')
 [ -z "$TOKEN" ] && echo "Login failed" && exit 1
 

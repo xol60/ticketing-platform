@@ -50,10 +50,15 @@ docker exec -i postgres-master psql -U ticketing -d ticket_db < "$SQL_FILE" 2>&1
 
 # ── 1. Login as admin to get a token for the PATCH calls ─────────────────────
 echo "🔑 Logging in as $ADMIN_USER..."
-LOGIN=$(curl -sf -X POST "$NGINX_URL/api/auth/login" \
+# The access token comes back only as an HttpOnly cookie, never in the body.
+# curl saves it to a cookie jar; the token is read from the jar and sent as a
+# Bearer header, which the gateway accepts from non-browser clients.
+COOKIE_JAR=$(mktemp)
+LOGIN=$(curl -sf -c "$COOKIE_JAR" -X POST "$NGINX_URL/api/auth/login" \
   -H "Content-Type: application/json" \
   -d "{\"emailOrUsername\":\"$ADMIN_USER\",\"password\":\"$ADMIN_PASS\"}")
-TOKEN=$(echo "$LOGIN" | jq -r '.data.accessToken')
+TOKEN=$(awk '$6 == "access_token" { print $7 }' "$COOKIE_JAR")
+rm -f "$COOKIE_JAR"
 USER_ID=$(echo "$LOGIN" | jq -r '.data.userId')
 if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
   echo "❌ Admin login failed — check ADMIN_USER / ADMIN_PASS env vars"

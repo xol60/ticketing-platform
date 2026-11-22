@@ -1,14 +1,11 @@
 package com.ticketing.ticket.client;
 
+import com.ticketing.common.http.Downstream;
 import com.ticketing.ticket.config.ClientProperties;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
-import org.apache.hc.core5.util.Timeout;
 import org.springframework.cache.annotation.Cacheable;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 import java.util.Optional;
@@ -34,29 +31,23 @@ import java.util.Optional;
  * and the caller falls back to face price (effectivePrice == facePrice).
  * Worse search UX than showing the surge price, but never worse than refusing
  * to serve the page.
+ *
+ * <p>The cache sits outside the circuit breaker ({@code @Cacheable} wraps the
+ * method, the breaker wraps only the HTTP exchange inside it), so a cached
+ * multiplier keeps being served while the circuit is open.
  */
 @Slf4j
 @Component
 public class PricingClient {
 
-    private final RestClient restClient;
+    private final Downstream pricingService;
 
-    public PricingClient(ClientProperties properties) {
+    public PricingClient(ClientProperties properties,
+                         CircuitBreakerRegistry circuitBreakers) {
         ClientProperties.PricingService config = properties.getPricingService();
-
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(config.getConnectTimeoutMs()))
-                .setResponseTimeout(Timeout.ofMilliseconds(config.getReadTimeoutMs()))
-                .build();
-
-        var httpClient = HttpClientBuilder.create()
-                .setDefaultRequestConfig(requestConfig)
-                .build();
-
-        this.restClient = RestClient.builder()
-                .baseUrl(config.getUrl())
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient))
-                .build();
+        this.pricingService = new Downstream("pricing-service", config.getUrl(),
+                config.getConnectTimeoutMs(), config.getReadTimeoutMs(),
+                circuitBreakers);
     }
 
     /**
@@ -79,10 +70,10 @@ public class PricingClient {
     @Cacheable(value = "event-multiplier", key = "#eventId", sync = true)
     public Optional<BigDecimal> getCurrentMultiplier(String eventId) {
         try {
-            PriceRuleSummary summary = restClient.get()
+            PriceRuleSummary summary = pricingService.call(rc -> rc.get()
                     .uri("/api/pricing/rules/{eventId}", eventId)
                     .retrieve()
-                    .body(PriceRuleSummary.class);
+                    .body(PriceRuleSummary.class));
             if (summary == null || summary.getSurgeMultiplier() == null) {
                 log.warn("pricing-service returned null/empty for eventId={}", eventId);
                 return Optional.empty();

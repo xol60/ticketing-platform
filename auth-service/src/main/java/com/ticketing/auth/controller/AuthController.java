@@ -1,16 +1,18 @@
 package com.ticketing.auth.controller;
 
 import com.ticketing.auth.dto.request.LoginRequest;
-import com.ticketing.auth.dto.request.RefreshRequest;
 import com.ticketing.auth.dto.request.RegisterRequest;
 import com.ticketing.auth.dto.response.AuthResponse;
 import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.service.AuthService;
+import com.ticketing.auth.service.IssuedTokens;
 import com.ticketing.common.dto.ApiResponse;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
@@ -21,7 +23,8 @@ import org.springframework.web.bind.annotation.*;
 @RequiredArgsConstructor
 public class AuthController {
 
-    private final AuthService authService;
+    private final AuthService        authService;
+    private final AuthCookies        cookies;
 
     /**
      * POST /api/auth/register
@@ -37,45 +40,50 @@ public class AuthController {
 
     /**
      * POST /api/auth/login
-     * Public — returns access + refresh token pair.
+     * Public — both tokens in HttpOnly cookies; the body carries user info only.
      */
     @PostMapping("/login")
     public ApiResponse<AuthResponse> login(
             @Valid @RequestBody LoginRequest request,
-            HttpServletRequest httpRequest) {
+            HttpServletRequest httpRequest,
+            HttpServletResponse httpResponse) {
         String ip         = resolveIp(httpRequest);
         String deviceInfo = httpRequest.getHeader("User-Agent");
-        AuthResponse auth = authService.login(request, ip, deviceInfo);
-        return ApiResponse.ok(auth);
+        IssuedTokens issued = authService.login(request, ip, deviceInfo);
+        return deliver(issued, httpResponse);
     }
 
     /**
      * POST /api/auth/refresh
-     * Public — rotates refresh token, issues new access token.
+     * Public — no body. The browser attaches the refresh-token cookie by itself;
+     * the response replaces both cookies. No token appears in the body, so even
+     * a script running in the page gains nothing portable by calling this.
      */
     @PostMapping("/refresh")
     public ApiResponse<AuthResponse> refresh(
-            @Valid @RequestBody RefreshRequest request,
-            HttpServletRequest httpRequest) {
+            HttpServletRequest httpRequest,
+            HttpServletResponse httpResponse) {
         String ip         = resolveIp(httpRequest);
         String deviceInfo = httpRequest.getHeader("User-Agent");
-        AuthResponse auth = authService.refresh(request, ip, deviceInfo);
-        return ApiResponse.ok(auth);
+        IssuedTokens issued = authService.refresh(cookies.readRefresh(httpRequest), ip, deviceInfo);
+        return deliver(issued, httpResponse);
     }
 
     /**
      * POST /api/auth/logout
      * Authenticated (via gateway X-User-Id header).
-     * Revokes current access token and optionally the refresh token.
+     * Revokes this device's refresh family and tells the browser to drop both
+     * cookies. The access token itself is revoked by the gateway, which strips
+     * it before forwarding, so authHeader is null on that path.
      */
     @PostMapping("/logout")
     public ApiResponse<Void> logout(
             @RequestHeader("X-User-Id")        String userId,
             @RequestHeader(value = "Authorization", required = false) String authHeader,
-            @RequestBody(required = false)     RefreshRequest body) {
-        String accessToken  = extractBearer(authHeader);
-        String refreshToken = body != null ? body.getRefreshToken() : null;
-        authService.logout(userId, accessToken, refreshToken);
+            HttpServletRequest httpRequest,
+            HttpServletResponse httpResponse) {
+        authService.logout(userId, extractBearer(authHeader), cookies.readRefresh(httpRequest));
+        cookies.clear(httpResponse);
         return ApiResponse.ok(null);
     }
 
@@ -85,8 +93,10 @@ public class AuthController {
      */
     @PostMapping("/logout-all")
     public ApiResponse<Void> logoutAll(
-            @RequestHeader("X-User-Id") String userId) {
+            @RequestHeader("X-User-Id") String userId,
+            HttpServletResponse httpResponse) {
         authService.logoutAll(userId);
+        cookies.clear(httpResponse);
         return ApiResponse.ok(null);
     }
 
@@ -117,6 +127,16 @@ public class AuthController {
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /**
+     * Tokens into cookies, user info into the body. no-store keeps the
+     * response, whose Set-Cookie headers carry live tokens, out of every cache.
+     */
+    private ApiResponse<AuthResponse> deliver(IssuedTokens issued, HttpServletResponse httpResponse) {
+        cookies.write(httpResponse, issued);
+        httpResponse.setHeader(HttpHeaders.CACHE_CONTROL, "no-store");
+        return ApiResponse.ok(issued.body());
+    }
 
     private String resolveIp(HttpServletRequest request) {
         String forwarded = request.getHeader("X-Forwarded-For");

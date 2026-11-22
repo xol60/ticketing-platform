@@ -50,6 +50,31 @@ clients:
     connect-timeout-ms: 500
     read-timeout-ms: 1000
 
+# ── Resilience around calls to other services ────────────────────────────────
+# Every client above goes through com.ticketing.common.http.Downstream:
+#   circuit breaker → HTTP pool → other service. No bulkhead: see Downstream.
+# Only configs.default is set. Each Downstream asks for its breaker by name
+# (ticket-service, pricing-service, ...) and an unnamed instance takes default.
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 20            # judge the last 20 calls
+        minimum-number-of-calls: 10        # ...but say nothing before 10 have happened
+        failure-rate-threshold: 50         # >= 50% failed -> OPEN
+        wait-duration-in-open-state: 15s   # reject instantly this long, then probe
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        # A 4xx is the other service answering (404 = "no such event"), not the
+        # service being down. Counting it would let bad input open the circuit.
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException
+        # register-health-indicator stays false (the default). With it on, an
+        # open circuit to a neighbour would report THIS service as DOWN, and
+        # whatever acts on health (a load balancer, a Kubernetes probe) would
+        # pull a healthy instance out for someone else's outage.
+
 # ── Database routing (master/slave) ──────────────────────────────────────────
 db:
   master:

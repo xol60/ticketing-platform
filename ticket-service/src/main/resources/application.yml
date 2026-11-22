@@ -43,15 +43,17 @@ server:
   port: 8082
 
 # ── Hot-event detection (EventHotnessWatchdog) ────────────────────────────────
-# View counts feed into Redis (event-views:{eventId}) on every detail-page hit
-# by TicketService.listAvailableTicketsByEvent. The watchdog scans them every
-# tick-seconds, toggles event-hot:{eventId} when thresholds cross, and
-# publishes EventHotnessChangedEvent on transitions. Hysteresis (enter > exit)
-# prevents flapping.
+# Every detail-page hit (TicketService.listAvailableTicketsByEvent) counts one
+# view in a 10 s bucket: event-views:{eventId}:{bucket}. Every tick-seconds the
+# watchdog adds up the last window-seconds of complete buckets, toggles
+# event-hot:{eventId} when thresholds cross, and publishes
+# EventHotnessChangedEvent on transitions. Hysteresis (enter > exit) prevents
+# flapping. The detail page refetches every 15 s, so one open tab = 4 views/min.
 hotness:
   enter-threshold:   50      # views/min to mark HOT
-  exit-threshold:    20      # views/min to mark not-HOT
-  window-seconds:    60      # rolling counter window (also Redis TTL on counter)
+  exit-threshold:    20      # views/min to mark not-HOT (must be < enter)
+  window-seconds:    60      # views are counted over this many seconds
+  bucket-seconds:    10      # counter granularity (window must be a multiple)
   tick-seconds:      10      # watchdog evaluation cadence
   flag-ttl-seconds:  120     # safety expiry on event-hot:* flag
   watchdog-enabled:  true    # set false to disable the @Scheduled tick (tests)
@@ -66,6 +68,31 @@ clients:
     url:               ${PRICING_SERVICE_URL:http://localhost:8085}
     connect-timeout-ms: 500
     read-timeout-ms:    1000
+
+# ── Resilience around calls to other services ────────────────────────────────
+# Every client above goes through com.ticketing.common.http.Downstream:
+#   circuit breaker → HTTP pool → other service. No bulkhead: see Downstream.
+# Only configs.default is set. Each Downstream asks for its breaker by name
+# (ticket-service, pricing-service, ...) and an unnamed instance takes default.
+resilience4j:
+  circuitbreaker:
+    configs:
+      default:
+        sliding-window-type: COUNT_BASED
+        sliding-window-size: 20            # judge the last 20 calls
+        minimum-number-of-calls: 10        # ...but say nothing before 10 have happened
+        failure-rate-threshold: 50         # >= 50% failed -> OPEN
+        wait-duration-in-open-state: 15s   # reject instantly this long, then probe
+        permitted-number-of-calls-in-half-open-state: 3
+        automatic-transition-from-open-to-half-open-enabled: true
+        # A 4xx is the other service answering (404 = "no such event"), not the
+        # service being down. Counting it would let bad input open the circuit.
+        ignore-exceptions:
+          - org.springframework.web.client.HttpClientErrorException
+        # register-health-indicator stays false (the default). With it on, an
+        # open circuit to a neighbour would report THIS service as DOWN, and
+        # whatever acts on health (a load balancer, a Kubernetes probe) would
+        # pull a healthy instance out for someone else's outage.
 
 # ── Database routing (master/slave) ──────────────────────────────────────────
 db:

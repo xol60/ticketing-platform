@@ -1,7 +1,6 @@
 package com.ticketing.auth.security;
 
-import com.ticketing.auth.config.AuthProperties;
-import lombok.RequiredArgsConstructor;
+import com.ticketing.auth.config.SecurityRedis;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Component;
@@ -9,22 +8,24 @@ import org.springframework.stereotype.Component;
 import java.time.Duration;
 
 /**
- * Stores revoked access token hashes in Redis.
+ * Stores revoked access token hashes in the security Redis.
  *
  * On logout the access token hash is written here with TTL = token remaining lifetime.
- * The API Gateway reads from this same Redis key space when doing cold-path validation.
+ * The API Gateway reads the same key from the same instance when doing token validation.
  *
  * Key format: "revoked:token:{hash}"
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class TokenRevocationStore {
 
     private static final String PREFIX = "revoked:token:";
 
     private final StringRedisTemplate redisTemplate;
-    private final AuthProperties      properties;
+
+    public TokenRevocationStore(SecurityRedis securityRedis) {
+        this.redisTemplate = securityRedis.template();
+    }
 
     public void revoke(String tokenHash, long ttlSeconds) {
         if (ttlSeconds <= 0) return;

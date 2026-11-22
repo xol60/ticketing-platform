@@ -1,30 +1,34 @@
 package com.ticketing.auth.service;
 
-import com.ticketing.auth.config.AuthProperties;
 import com.ticketing.auth.domain.model.RefreshToken;
+import com.ticketing.auth.domain.model.RefreshToken.RevokeReason;
 import com.ticketing.auth.domain.model.User;
 import com.ticketing.auth.domain.repository.RefreshTokenRepository;
 import com.ticketing.auth.domain.repository.UserRepository;
 import com.ticketing.auth.dto.request.LoginRequest;
-import com.ticketing.auth.dto.request.RefreshRequest;
 import com.ticketing.auth.dto.request.RegisterRequest;
-import com.ticketing.auth.dto.response.AuthResponse;
 import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.exception.AuthException;
+import com.ticketing.auth.kafka.SecurityEventProducer;
 import com.ticketing.auth.security.JwtTokenService;
+import com.ticketing.auth.security.RefreshGraceStore;
+import com.ticketing.auth.security.TokenGenerationStore;
 import com.ticketing.auth.security.TokenRevocationStore;
+import com.ticketing.common.events.SecurityAlertEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.*;
@@ -40,17 +44,26 @@ class AuthServiceTest {
     @Mock JwtTokenService        jwtTokenService;
     @Mock TokenRevocationStore   revocationStore;
     @Mock PasswordEncoder        passwordEncoder;
-    @Mock AuthProperties         properties;
+    @Mock TokenGenerationStore   tokenGenerations;
+    @Mock SecurityEventProducer  securityEventProducer;
+    @Mock RefreshGraceStore      graceStore;
 
     @InjectMocks AuthService authService;
 
-    private AuthProperties.Token tokenProps;
+    private static User activeUser() {
+        return User.builder()
+                .id("user-001").email("alice@example.com").username("alice")
+                .passwordHash("hashed").role(User.Role.USER)
+                .enabled(true).failedLoginAttempts(0).build();
+    }
 
-    @BeforeEach
-    void setUp() {
-        tokenProps = new AuthProperties.Token();
-        tokenProps.setMaxRefreshTokensPerUser(5);
-        when(properties.getToken()).thenReturn(tokenProps);
+    /** save() as JPA does it: @PrePersist assigns the id. */
+    private void saveAssignsIds() {
+        when(refreshTokenRepository.save(any())).thenAnswer(inv -> {
+            RefreshToken t = inv.getArgument(0);
+            t.prePersist();
+            return t;
+        });
     }
 
     // ── Register ──────────────────────────────────────────────────────────────
@@ -122,46 +135,41 @@ class AuthServiceTest {
     @DisplayName("login()")
     class Login {
 
-        private User activeUser;
+        private User user;
 
         @BeforeEach
         void setUp() {
-            activeUser = User.builder()
-                    .id("user-001")
-                    .email("alice@example.com")
-                    .username("alice")
-                    .passwordHash("hashed")
-                    .role(User.Role.USER)
-                    .enabled(true)
-                    .failedLoginAttempts(0)
-                    .build();
+            user = activeUser();
         }
 
         @Test
-        @DisplayName("returns token pair on valid credentials")
+        @DisplayName("access token in the body, refresh token apart, new family per login")
         void login_success() {
             var req = new LoginRequest();
             req.setEmailOrUsername("alice@example.com");
             req.setPassword("Password@1234");
 
-            when(userRepository.findByEmail("alice@example.com"))
-                    .thenReturn(Optional.of(activeUser));
+            when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
             when(passwordEncoder.matches("Password@1234", "hashed")).thenReturn(true);
-            when(jwtTokenService.generateAccessToken(eq(activeUser), anyLong())).thenReturn("access.token");
+            when(tokenGenerations.current("user-001")).thenReturn(3L);
+            when(jwtTokenService.generateAccessToken(user, 3L)).thenReturn("access.token");
             when(jwtTokenService.generateRefreshToken()).thenReturn("raw-refresh-token");
             when(jwtTokenService.hashRefreshToken("raw-refresh-token")).thenReturn("hashed-rt");
             when(jwtTokenService.refreshTokenExpirySeconds()).thenReturn(604800L);
-            when(refreshTokenRepository.findByUserIdOrderByCreatedAtAsc(anyString()))
-                    .thenReturn(List.of());
-            when(refreshTokenRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+            saveAssignsIds();
             when(userRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
-            AuthResponse response = authService.login(req, "127.0.0.1", "TestAgent");
+            IssuedTokens issued = authService.login(req, "127.0.0.1", "TestAgent");
 
-            assertThat(response.getAccessToken()).isEqualTo("access.token");
-            assertThat(response.getRefreshToken()).isEqualTo("raw-refresh-token");
-            assertThat(response.getUserId()).isEqualTo("user-001");
-            assertThat(response.getTokenType()).isEqualTo("Bearer");
+            assertThat(issued.accessToken()).isEqualTo("access.token");
+            assertThat(issued.body().getUserId()).isEqualTo("user-001");
+            assertThat(issued.refreshToken()).isEqualTo("raw-refresh-token");
+            verify(jwtTokenService).generateAccessToken(user, 3L); // current generation embedded
+
+            ArgumentCaptor<RefreshToken> saved = ArgumentCaptor.forClass(RefreshToken.class);
+            verify(refreshTokenRepository).save(saved.capture()); // only the new session: none is evicted
+            assertThat(saved.getValue().getFamilyId()).isNotBlank();
+            assertThat(saved.getValue().getTokenHash()).isEqualTo("hashed-rt");
         }
 
         @Test
@@ -171,8 +179,7 @@ class AuthServiceTest {
             req.setEmailOrUsername("alice@example.com");
             req.setPassword("wrong");
 
-            when(userRepository.findByEmail("alice@example.com"))
-                    .thenReturn(Optional.of(activeUser));
+            when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
             when(passwordEncoder.matches("wrong", "hashed")).thenReturn(false);
             when(userRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
@@ -180,19 +187,18 @@ class AuthServiceTest {
                     .isInstanceOf(AuthException.class)
                     .hasMessageContaining("Invalid");
 
-            assertThat(activeUser.getFailedLoginAttempts()).isEqualTo(1);
+            assertThat(user.getFailedLoginAttempts()).isEqualTo(1);
         }
 
         @Test
         @DisplayName("throws when account is locked")
         void login_accountLocked() {
-            activeUser.setLockedUntil(Instant.now().plusSeconds(300));
+            user.setLockedUntil(Instant.now().plusSeconds(300));
             var req = new LoginRequest();
             req.setEmailOrUsername("alice@example.com");
             req.setPassword("Password@1234");
 
-            when(userRepository.findByEmail("alice@example.com"))
-                    .thenReturn(Optional.of(activeUser));
+            when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
 
             assertThatThrownBy(() -> authService.login(req, "127.0.0.1", "agent"))
                     .isInstanceOf(AuthException.class)
@@ -206,63 +212,273 @@ class AuthServiceTest {
     @DisplayName("refresh()")
     class Refresh {
 
-        @Test
-        @DisplayName("rotates token on valid refresh token")
-        void refresh_success() {
-            User user = User.builder()
-                    .id("user-001").email("alice@example.com")
-                    .username("alice").role(User.Role.USER)
-                    .enabled(true).failedLoginAttempts(0).build();
+        private User user;
+        private RefreshToken r1;   // the token the client presents
+        private RefreshToken r2;   // what r1 was rotated into
 
-            RefreshToken stored = RefreshToken.builder()
-                    .id("rt-001")
-                    .tokenHash("hashed-rt")
-                    .user(user)
-                    .expiresAt(Instant.now().plusSeconds(3600))
-                    .revoked(false)
-                    .build();
+        @BeforeEach
+        void setUp() {
+            user = activeUser();
+            r1 = RefreshToken.builder()
+                    .id("rt-1").tokenHash("hash-r1").user(user).familyId("fam-1")
+                    .expiresAt(Instant.now().plusSeconds(3600)).revoked(false).build();
+            r2 = RefreshToken.builder()
+                    .id("rt-2").tokenHash("hash-r2").user(user).familyId("fam-1")
+                    .expiresAt(Instant.now().plusSeconds(3600)).revoked(false).build();
+        }
 
-            var req = new RefreshRequest();
-            req.setRefreshToken("raw-refresh-token");
+        /** The lookup sequence every refresh goes through: owner, user lock, token. */
+        private void presenting(RefreshToken token) {
+            when(jwtTokenService.hashRefreshToken("raw-r1")).thenReturn("hash-r1");
+            when(refreshTokenRepository.findUserIdByTokenHash("hash-r1")).thenReturn(Optional.of("user-001"));
+            when(userRepository.lockById("user-001")).thenReturn(Optional.of(user));
+            when(refreshTokenRepository.findByTokenHashForUpdate("hash-r1")).thenReturn(Optional.of(token));
+        }
 
-            when(jwtTokenService.hashRefreshToken("raw-refresh-token")).thenReturn("hashed-rt");
-            when(refreshTokenRepository.findByTokenHash("hashed-rt"))
-                    .thenReturn(Optional.of(stored));
-            when(jwtTokenService.generateAccessToken(eq(user), anyLong())).thenReturn("new-access");
-            when(jwtTokenService.generateRefreshToken()).thenReturn("new-raw-refresh");
-            when(jwtTokenService.hashRefreshToken("new-raw-refresh")).thenReturn("new-hashed-rt");
+        private void minting(String raw, String hash) {
+            when(jwtTokenService.generateRefreshToken()).thenReturn(raw);
+            when(jwtTokenService.hashRefreshToken(raw)).thenReturn(hash);
             when(jwtTokenService.refreshTokenExpirySeconds()).thenReturn(604800L);
-            when(refreshTokenRepository.findByUserIdOrderByCreatedAtAsc(anyString()))
-                    .thenReturn(List.of());
-            when(refreshTokenRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
+            saveAssignsIds();
+        }
 
-            AuthResponse response = authService.refresh(req, "127.0.0.1", "agent");
+        private void r1RotatedInto(RefreshToken successor) {
+            r1.revoke(RevokeReason.ROTATED);
+            r1.setReplacedById(successor.getId());
+            when(refreshTokenRepository.findById(successor.getId())).thenReturn(Optional.of(successor));
+        }
 
-            assertThat(response.getAccessToken()).isEqualTo("new-access");
-            assertThat(stored.isRevoked()).isTrue(); // old token revoked
+        private void assertPlainRejection() {
+            assertThatThrownBy(() -> authService.refresh("raw-r1", "1.2.3.4", "agent"))
+                    .isInstanceOf(AuthException.class);
+            verify(refreshTokenRepository, never()).revokeFamily(any(), any(), any());
+            verify(tokenGenerations, never()).increment(any());
+            verifyNoInteractions(securityEventProducer);
+        }
+
+        private void assertTheftHandled() {
+            assertThatThrownBy(() -> authService.refresh("raw-r1", "1.2.3.4", "agent"))
+                    .isInstanceOf(AuthException.class)
+                    .hasMessageContaining("no longer valid");
+            verify(refreshTokenRepository).revokeFamily(eq("fam-1"), eq(RevokeReason.REUSE_DETECTED), any());
+            verify(refreshTokenRepository, never()).revokeAllForUser(any(), any(), any()); // other devices untouched
+            verify(tokenGenerations).increment("user-001"); // every access token of the user dies
+            ArgumentCaptor<SecurityAlertEvent> alert = ArgumentCaptor.forClass(SecurityAlertEvent.class);
+            verify(securityEventProducer).publishAlert(alert.capture());
+            assertThat(alert.getValue().getAlertType()).isEqualTo("REFRESH_TOKEN_REUSE");
         }
 
         @Test
-        @DisplayName("throws and revokes all tokens on reuse attempt")
-        void refresh_reuse_detected() {
-            User user = User.builder().id("user-001").build();
-            RefreshToken revoked = RefreshToken.builder()
-                    .id("rt-001").tokenHash("hashed").user(user)
-                    .expiresAt(Instant.now().plusSeconds(3600))
-                    .revoked(true).build();
+        @DisplayName("locks the user before reading the token")
+        void refresh_lockOrder() {
+            presenting(r1);
+            minting("raw-r2", "hash-r2");
 
-            var req = new RefreshRequest();
-            req.setRefreshToken("raw");
+            authService.refresh("raw-r1", "1.2.3.4", "agent");
 
-            when(jwtTokenService.hashRefreshToken("raw")).thenReturn("hashed");
-            when(refreshTokenRepository.findByTokenHash("hashed"))
-                    .thenReturn(Optional.of(revoked));
+            InOrder order = inOrder(refreshTokenRepository, userRepository);
+            order.verify(refreshTokenRepository).findUserIdByTokenHash("hash-r1");
+            order.verify(userRepository).lockById("user-001");
+            order.verify(refreshTokenRepository).findByTokenHashForUpdate("hash-r1");
+        }
 
-            assertThatThrownBy(() -> authService.refresh(req, "127.0.0.1", "agent"))
+        @Test
+        @DisplayName("valid token: rotates within the family and remembers the successor")
+        void refresh_rotates() {
+            presenting(r1);
+            minting("raw-r2", "hash-r2");
+
+            IssuedTokens issued = authService.refresh("raw-r1", "1.2.3.4", "agent");
+
+            assertThat(issued.refreshToken()).isEqualTo("raw-r2");
+            assertThat(r1.isRevoked()).isTrue();
+            assertThat(r1.getRevokeReason()).isEqualTo(RevokeReason.ROTATED);
+
+            ArgumentCaptor<RefreshToken> saved = ArgumentCaptor.forClass(RefreshToken.class);
+            verify(refreshTokenRepository).save(saved.capture());
+            assertThat(saved.getValue().getFamilyId()).isEqualTo("fam-1");
+            assertThat(r1.getReplacedById()).isEqualTo(saved.getValue().getId());
+            verify(graceStore).remember("hash-r1", "raw-r2");
+        }
+
+        @Test
+        @DisplayName("rotated token inside the grace window: same successor, nothing minted")
+        void refresh_graceReturnsSameSuccessor() {
+            presenting(r1);
+            r1RotatedInto(r2);
+            when(graceStore.successorOf("hash-r1")).thenReturn(Optional.of("raw-r2"));
+            when(jwtTokenService.hashRefreshToken("raw-r2")).thenReturn("hash-r2");
+
+            IssuedTokens issued = authService.refresh("raw-r1", "1.2.3.4", "agent");
+
+            assertThat(issued.refreshToken()).isEqualTo("raw-r2");
+            assertThat(r2.isValid()).isTrue();
+            verify(refreshTokenRepository, never()).save(any());
+            verifyNoInteractions(securityEventProducer);
+        }
+
+        @Test
+        @DisplayName("rotated token after the window, successor never used: supersede, no alarm")
+        void refresh_supersedesUnusedSuccessor() {
+            presenting(r1);
+            r1RotatedInto(r2);
+            when(graceStore.successorOf("hash-r1")).thenReturn(Optional.empty());
+            minting("raw-r2b", "hash-r2b");
+
+            IssuedTokens issued = authService.refresh("raw-r1", "1.2.3.4", "agent");
+
+            assertThat(issued.refreshToken()).isEqualTo("raw-r2b");
+            assertThat(r2.getRevokeReason()).isEqualTo(RevokeReason.SUPERSEDED);
+            assertThat(r1.getReplacedById()).isNotEqualTo("rt-2").isNotNull();
+            verify(graceStore).remember("hash-r1", "raw-r2b");
+            verify(tokenGenerations, never()).increment(any());
+            verifyNoInteractions(securityEventProducer);
+        }
+
+        @Test
+        @DisplayName("rotated token whose successor was used: theft, only this family revoked")
+        void refresh_successorUsed_isTheft() {
+            presenting(r1);
+            r2.revoke(RevokeReason.ROTATED);
+            r1RotatedInto(r2);
+
+            assertTheftHandled();
+        }
+
+        @Test
+        @DisplayName("superseded token presented: theft")
+        void refresh_superseded_isTheft() {
+            r1.revoke(RevokeReason.SUPERSEDED);
+            presenting(r1);
+
+            assertTheftHandled();
+        }
+
+        @Test
+        @DisplayName("token from a logged-out session: plain 401, no alarm")
+        void refresh_loggedOut_isPlainRejection() {
+            r1.revoke(RevokeReason.LOGOUT);
+            presenting(r1);
+
+            assertPlainRejection();
+        }
+
+        @Test
+        @DisplayName("token revoked before reasons existed: plain 401, no alarm")
+        void refresh_legacyRevoked_isPlainRejection() {
+            r1.setRevoked(true); // revokeReason stays null, as on rows from before V2
+            presenting(r1);
+
+            assertPlainRejection();
+        }
+
+        @Test
+        @DisplayName("rotated token whose successor was logged out: plain 401, no alarm")
+        void refresh_successorLoggedOut_isPlainRejection() {
+            presenting(r1);
+            r2.revoke(RevokeReason.LOGOUT);
+            r1RotatedInto(r2);
+
+            assertPlainRejection();
+        }
+
+        @Test
+        @DisplayName("no cookie: rejected before any lookup")
+        void refresh_missingCookie() {
+            assertThatThrownBy(() -> authService.refresh(null, "1.2.3.4", "agent"))
                     .isInstanceOf(AuthException.class)
-                    .hasMessageContaining("invalid");
+                    .hasMessageContaining("missing");
+            verifyNoInteractions(refreshTokenRepository, userRepository);
+        }
 
-            verify(refreshTokenRepository).revokeAllForUser(eq("user-001"), any(Instant.class));
+        @Test
+        @DisplayName("disabled account cannot refresh")
+        void refresh_disabledUser() {
+            user.setEnabled(false);
+            presenting(r1);
+
+            assertThatThrownBy(() -> authService.refresh("raw-r1", "1.2.3.4", "agent"))
+                    .isInstanceOf(AuthException.class)
+                    .hasMessageContaining("disabled");
+            assertThat(r1.isRevoked()).isFalse();
+        }
+
+        @Test
+        @DisplayName("theft still revokes the family when the generation bump fails")
+        void refresh_theft_genBumpFails() {
+            r1.revoke(RevokeReason.SUPERSEDED);
+            presenting(r1);
+            doThrow(new RuntimeException("redis down")).when(tokenGenerations).increment("user-001");
+
+            assertThatThrownBy(() -> authService.refresh("raw-r1", "1.2.3.4", "agent"))
+                    .isInstanceOf(AuthException.class); // a 401, not a 500 that would roll back
+            verify(refreshTokenRepository).revokeFamily(eq("fam-1"), eq(RevokeReason.REUSE_DETECTED), any());
+        }
+
+        @Test
+        @DisplayName("a 401 from refresh does not roll back what it wrote")
+        void refresh_commitsOnAuthException() throws Exception {
+            Transactional tx = AuthService.class
+                    .getMethod("refresh", String.class, String.class, String.class)
+                    .getAnnotation(Transactional.class);
+
+            assertThat(tx.noRollbackFor()).contains(AuthException.class);
+        }
+    }
+
+    // ── Logout ────────────────────────────────────────────────────────────────
+
+    @Nested
+    @DisplayName("logout() / logoutAll()")
+    class Logout {
+
+        private User user;
+        private RefreshToken r1;
+
+        @BeforeEach
+        void setUp() {
+            user = activeUser();
+            r1 = RefreshToken.builder()
+                    .id("rt-1").tokenHash("hash-r1").user(user).familyId("fam-1")
+                    .expiresAt(Instant.now().plusSeconds(3600)).revoked(false).build();
+        }
+
+        @Test
+        @DisplayName("logout revokes this device's family and the access token")
+        void logout_revokesFamily() {
+            when(jwtTokenService.hashAccessToken("access")).thenReturn("hash-a");
+            when(jwtTokenService.accessTokenExpirySeconds()).thenReturn(900L);
+            when(jwtTokenService.hashRefreshToken("raw-r1")).thenReturn("hash-r1");
+            when(refreshTokenRepository.findByTokenHashForUpdate("hash-r1")).thenReturn(Optional.of(r1));
+
+            authService.logout("user-001", "access", "raw-r1");
+
+            verify(revocationStore).revoke("hash-a", 900L);
+            verify(userRepository).lockById("user-001");
+            verify(refreshTokenRepository).revokeFamily(eq("fam-1"), eq(RevokeReason.LOGOUT), any());
+            verify(tokenGenerations, never()).increment(any()); // other devices keep working
+        }
+
+        @Test
+        @DisplayName("logout ignores a refresh cookie that belongs to another user")
+        void logout_foreignCookie() {
+            when(jwtTokenService.hashRefreshToken("raw-r1")).thenReturn("hash-r1");
+            when(refreshTokenRepository.findByTokenHashForUpdate("hash-r1")).thenReturn(Optional.of(r1));
+
+            authService.logout("someone-else", null, "raw-r1");
+
+            verify(refreshTokenRepository, never()).revokeFamily(any(), any(), any());
+        }
+
+        @Test
+        @DisplayName("logout-all locks the user, revokes every token, bumps the generation")
+        void logoutAll_revokesEverything() {
+            authService.logoutAll("user-001");
+
+            InOrder order = inOrder(userRepository, refreshTokenRepository, tokenGenerations);
+            order.verify(userRepository).lockById("user-001");
+            order.verify(refreshTokenRepository).revokeAllForUser(eq("user-001"), eq(RevokeReason.LOGOUT_ALL), any());
+            order.verify(tokenGenerations).increment("user-001");
         }
     }
 }

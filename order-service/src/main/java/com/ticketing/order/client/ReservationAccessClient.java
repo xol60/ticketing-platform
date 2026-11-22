@@ -1,13 +1,10 @@
 package com.ticketing.order.client;
 
+import com.ticketing.common.http.Downstream;
 import com.ticketing.order.config.ClientProperties;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
-import org.apache.hc.core5.util.Timeout;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
 
 import java.util.Map;
 
@@ -30,24 +27,14 @@ import java.util.Map;
 @Component
 public class ReservationAccessClient {
 
-    private final RestClient restClient;
+    private final Downstream reservationService;
 
-    public ReservationAccessClient(ClientProperties properties) {
+    public ReservationAccessClient(ClientProperties properties,
+                                   CircuitBreakerRegistry circuitBreakers) {
         ClientProperties.ReservationService config = properties.getReservationService();
-
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(config.getConnectTimeoutMs()))
-                .setResponseTimeout(Timeout.ofMilliseconds(config.getReadTimeoutMs()))
-                .build();
-
-        var httpClient = HttpClientBuilder.create()
-                .setDefaultRequestConfig(requestConfig)
-                .build();
-
-        this.restClient = RestClient.builder()
-                .baseUrl(config.getUrl())
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient))
-                .build();
+        this.reservationService = new Downstream("reservation-service", config.getUrl(),
+                config.getConnectTimeoutMs(), config.getReadTimeoutMs(),
+                circuitBreakers);
     }
 
     /**
@@ -66,11 +53,11 @@ public class ReservationAccessClient {
     @SuppressWarnings("unchecked")
     public boolean isAllowedToPurchase(String ticketId, String userId) {
         try {
-            Map<String, Object> response = restClient.get()
+            Map<String, Object> response = reservationService.call(rc -> rc.get()
                     .uri("/internal/reservations/{ticketId}/promotion-check?userId={userId}",
                             ticketId, userId)
                     .retrieve()
-                    .body(Map.class);
+                    .body(Map.class));
 
             if (response == null) {
                 log.warn("Null response from reservation-service for ticketId={} userId={} — failing open",
@@ -80,7 +67,7 @@ public class ReservationAccessClient {
             return Boolean.TRUE.equals(response.get("allowed"));
 
         } catch (Exception e) {
-            // Network errors, timeouts, 5xx — fail open
+            // Network errors, timeouts, 5xx, open circuit — fail open
             log.warn("Reservation access check unavailable for ticketId={} userId={} — failing open: {}",
                     ticketId, userId, e.getMessage());
             return true;

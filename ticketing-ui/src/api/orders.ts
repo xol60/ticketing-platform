@@ -35,9 +35,9 @@ export const ordersApi = {
   cancelPrice: (id: string) =>
     api.post<ApiResponse<Order>>(`/api/orders/${id}/cancel-price`).then((r: AxiosResponse<ApiResponse<Order>>) => r.data.data),
 
-  /** Returns an EventSource for real-time order status updates */
-  streamOrder: (id: string): EventSource => {
-    const token = localStorage.getItem('accessToken');
-    return new EventSource(`/api/orders/${id}/stream?token=${token}`);
-  },
+  /** Returns an EventSource for real-time order status updates. EventSource
+   *  cannot set headers, but on the same origin it sends cookies — including
+   *  the access_token one the gateway authenticates. */
+  streamOrder: (id: string): EventSource =>
+    new EventSource(`/api/orders/${id}/stream`),
 };

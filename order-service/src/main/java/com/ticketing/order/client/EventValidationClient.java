@@ -1,13 +1,10 @@
 package com.ticketing.order.client;
 
+import com.ticketing.common.http.Downstream;
 import com.ticketing.order.config.ClientProperties;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
-import org.apache.hc.core5.util.Timeout;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestClient;
 
 /**
  * Anti-Corruption Layer: HTTP client that calls ticket-service to verify
@@ -18,29 +15,21 @@ import org.springframework.web.client.RestClient;
  *  - Returns true (fail-open) if ticket-service is unreachable, times out, or errors —
  *    because the saga orchestrator will perform its own guard check once the
  *    reserve command reaches ticket-service.
+ *  - An open circuit lands in the same fail-open branch, but without waiting
+ *    for a timeout first.
  */
 @Slf4j
 @Component
 public class EventValidationClient {
 
-    private final RestClient restClient;
+    private final Downstream ticketService;
 
-    public EventValidationClient(ClientProperties properties) {
+    public EventValidationClient(ClientProperties properties,
+                                 CircuitBreakerRegistry circuitBreakers) {
         ClientProperties.TicketService config = properties.getTicketService();
-
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(config.getConnectTimeoutMs()))
-                .setResponseTimeout(Timeout.ofMilliseconds(config.getReadTimeoutMs()))
-                .build();
-
-        var httpClient = HttpClientBuilder.create()
-                .setDefaultRequestConfig(requestConfig)
-                .build();
-
-        this.restClient = RestClient.builder()
-                .baseUrl(config.getUrl())
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient))
-                .build();
+        this.ticketService = new Downstream("ticket-service", config.getUrl(),
+                config.getConnectTimeoutMs(), config.getReadTimeoutMs(),
+                circuitBreakers);
     }
 
     /**
@@ -49,10 +38,10 @@ public class EventValidationClient {
      */
     public boolean isEventOpenForSales(String ticketId) {
         try {
-            EventSummary summary = restClient.get()
+            EventSummary summary = ticketService.call(rc -> rc.get()
                     .uri("/internal/tickets/{ticketId}/event-status", ticketId)
                     .retrieve()
-                    .body(EventSummary.class);
+                    .body(EventSummary.class));
             if (summary == null) {
                 log.warn("Null response from ticket-service for ticketId={}, failing open", ticketId);
                 return true;

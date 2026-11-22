@@ -21,9 +21,7 @@ export interface User {
  *                              source).
  */
 export interface AuthResponse {
-  accessToken: string;
-  refreshToken: string;
-  tokenType: string;
+  // No tokens: the server sets both as HttpOnly cookies, unreadable here.
   accessTokenExpiresIn: number;
   userId: string;
   username: string;

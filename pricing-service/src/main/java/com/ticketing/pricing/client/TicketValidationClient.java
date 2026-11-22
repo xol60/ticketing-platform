@@ -1,16 +1,13 @@
 package com.ticketing.pricing.client;
 
+import com.ticketing.common.http.Downstream;
 import com.ticketing.pricing.config.CacheConfig;
 import com.ticketing.pricing.config.ClientProperties;
+import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
-import org.apache.hc.client5.http.config.RequestConfig;
-import org.apache.hc.client5.http.impl.classic.HttpClientBuilder;
-import org.apache.hc.core5.util.Timeout;
 import org.springframework.cache.annotation.Cacheable;
-import org.springframework.http.client.HttpComponentsClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
-import org.springframework.web.client.RestClient;
 
 import java.math.BigDecimal;
 
@@ -18,29 +15,21 @@ import java.math.BigDecimal;
 /**
  * Validates that an event exists in ticket-service before a price rule is created.
  * Fail-closed: if the event doesn't exist or the call fails, throws an exception.
+ * An open circuit fails closed the same way, only sooner.
+ * A 404 is an answer, not an outage, and does not count against the circuit.
  */
 @Slf4j
 @Component
 public class TicketValidationClient {
 
-    private final RestClient restClient;
+    private final Downstream ticketService;
 
-    public TicketValidationClient(ClientProperties properties) {
+    public TicketValidationClient(ClientProperties properties,
+                                  CircuitBreakerRegistry circuitBreakers) {
         ClientProperties.TicketService config = properties.getTicketService();
-
-        RequestConfig requestConfig = RequestConfig.custom()
-                .setConnectionRequestTimeout(Timeout.ofMilliseconds(config.getConnectTimeoutMs()))
-                .setResponseTimeout(Timeout.ofMilliseconds(config.getReadTimeoutMs()))
-                .build();
-
-        var httpClient = HttpClientBuilder.create()
-                .setDefaultRequestConfig(requestConfig)
-                .build();
-
-        this.restClient = RestClient.builder()
-                .baseUrl(config.getUrl())
-                .requestFactory(new HttpComponentsClientHttpRequestFactory(httpClient))
-                .build();
+        this.ticketService = new Downstream("ticket-service", config.getUrl(),
+                config.getConnectTimeoutMs(), config.getReadTimeoutMs(),
+                circuitBreakers);
     }
 
     /**
@@ -51,10 +40,10 @@ public class TicketValidationClient {
      */
     public void validateEventExists(String eventId) {
         try {
-            restClient.get()
+            ticketService.call(rc -> rc.get()
                     .uri("/internal/events/{eventId}/status", eventId)
                     .retrieve()
-                    .toBodilessEntity();
+                    .toBodilessEntity());
             log.debug("Event {} confirmed to exist in ticket-service", eventId);
         } catch (HttpClientErrorException.NotFound e) {
             throw new IllegalArgumentException("Event not found: " + eventId);
@@ -74,10 +63,10 @@ public class TicketValidationClient {
     @Cacheable(value = CacheConfig.FACE_PRICE_CACHE, key = "#ticketId", sync = true)
     public TicketSummary getTicketSummary(String ticketId) {
         try {
-            TicketSummary summary = restClient.get()
+            TicketSummary summary = ticketService.call(rc -> rc.get()
                     .uri("/api/tickets/{ticketId}", ticketId)
                     .retrieve()
-                    .body(TicketSummary.class);
+                    .body(TicketSummary.class));
             if (summary == null || summary.getFacePrice() == null) {
                 throw new IllegalStateException("Invalid response from ticket-service for ticketId=" + ticketId);
             }
@@ -110,10 +99,10 @@ public class TicketValidationClient {
      */
     public String getEventOwnerId(String eventId) {
         try {
-            EventOwnerView view = restClient.get()
+            EventOwnerView view = ticketService.call(rc -> rc.get()
                     .uri("/internal/events/{eventId}/status", eventId)
                     .retrieve()
-                    .body(EventOwnerView.class);
+                    .body(EventOwnerView.class));
             return view != null ? view.ownerId() : null;
         } catch (HttpClientErrorException.NotFound e) {
             throw new IllegalArgumentException("Event not found: " + eventId);
