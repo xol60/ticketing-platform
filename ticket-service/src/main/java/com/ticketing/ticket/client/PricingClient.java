@@ -70,18 +70,30 @@ public class PricingClient {
     @Cacheable(value = "event-multiplier", key = "#eventId", sync = true)
     public Optional<BigDecimal> getCurrentMultiplier(String eventId) {
         try {
-            PriceRuleSummary summary = pricingService.call(rc -> rc.get()
-                    .uri("/api/pricing/rules/{eventId}", eventId)
-                    .retrieve()
-                    .body(PriceRuleSummary.class));
-            if (summary == null || summary.getSurgeMultiplier() == null) {
-                log.warn("pricing-service returned null/empty for eventId={}", eventId);
-                return Optional.empty();
-            }
-            return Optional.of(summary.getSurgeMultiplier());
+            return Optional.of(fetchMultiplier(eventId));
         } catch (Exception e) {
             log.warn("pricing-service unreachable for eventId={}: {}", eventId, e.getMessage());
             return Optional.empty();
         }
+    }
+
+    /**
+     * One uncached call to pricing-service. Throws on any failure, including an
+     * answer without a multiplier.
+     *
+     * <p>Also the background refresh of the {@code event-multiplier} entry (see
+     * CacheConfig). It must call this method, not the cached one: the cached
+     * one would just return the entry being refreshed. Throwing, instead of
+     * returning empty, tells the cache to keep the multiplier it already has.
+     */
+    public BigDecimal fetchMultiplier(String eventId) {
+        PriceRuleSummary summary = pricingService.call(rc -> rc.get()
+                .uri("/api/pricing/rules/{eventId}", eventId)
+                .retrieve()
+                .body(PriceRuleSummary.class));
+        if (summary == null || summary.getSurgeMultiplier() == null) {
+            throw new IllegalStateException("pricing-service returned no multiplier for eventId=" + eventId);
+        }
+        return summary.getSurgeMultiplier();
     }
 }

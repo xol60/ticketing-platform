@@ -1,6 +1,5 @@
 package com.ticketing.ticket.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ticketing.common.events.TicketReleasedEvent;
 import com.ticketing.common.events.TicketReservedEvent;
 import com.ticketing.common.events.TicketReserveCommand;
@@ -64,7 +63,6 @@ class TicketServiceIdempotencyTest {
     @Mock RedisTemplate<String, String> redisTemplate;
     @Mock ValueOperations<String, String> valueOps;
     @Mock EventRepository       eventRepository;
-    @Mock ObjectMapper          objectMapper;
     @Mock TransactionTemplate   txTemplate;
     @Mock PricingClient         pricingClient;   // Not exercised by reserve-idempotency tests, but
                                                   // required by the constructor since Phase 3b
@@ -72,6 +70,8 @@ class TicketServiceIdempotencyTest {
     /** Constructor dep added by the hotness watchdog work; idempotency tests
      *  don't trip the listAvailableTicketsByEvent path. */
     @Mock com.ticketing.ticket.watchdog.EventViewCounter viewCounter;
+    @Mock com.ticketing.ticket.cache.TicketL2Cache     l2Cache;
+    @Mock com.ticketing.ticket.cache.TicketReadThrough readThrough;
 
     private TicketService ticketService;
 
@@ -88,8 +88,8 @@ class TicketServiceIdempotencyTest {
     void setUp() {
         ticketService = new TicketService(
                 ticketRepository, ticketMapper, eventPublisher,
-                redisTemplate, eventRepository, objectMapper, txTemplate,
-                pricingClient, viewCounter);
+                redisTemplate, eventRepository, txTemplate,
+                pricingClient, viewCounter, l2Cache, readThrough);
 
         when(redisTemplate.opsForValue()).thenReturn(valueOps);
         // Redis SETNX always succeeds in these tests — we're testing the DB-level idempotency

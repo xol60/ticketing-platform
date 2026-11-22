@@ -45,6 +45,13 @@
       <artifactId>spring-boot-starter-data-redis</artifactId>
       <scope>provided</scope>
     </dependency>
+    <!-- JitteredExpiry (com.ticketing.common.cache) is a Caffeine Expiry.
+         Provided scope: only the services with Caffeine caches declare it. -->
+    <dependency>
+      <groupId>com.github.ben-manes.caffeine</groupId>
+      <artifactId>caffeine</artifactId>
+      <scope>provided</scope>
+    </dependency>
     <!-- Downstream (com.ticketing.common.http) builds the HTTP client and wraps
          each call in a circuit breaker. Provided scope for the
          same reason as Redis above: only the services that call another

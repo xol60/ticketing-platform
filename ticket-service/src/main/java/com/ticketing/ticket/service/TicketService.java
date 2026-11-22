@@ -1,9 +1,9 @@
 package com.ticketing.ticket.service;
 
-import com.fasterxml.jackson.core.type.TypeReference;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ticketing.common.events.*;
 import com.ticketing.common.exception.ErrorCode;
+import com.ticketing.ticket.cache.TicketL2Cache;
+import com.ticketing.ticket.cache.TicketReadThrough;
 import com.ticketing.ticket.client.PricingClient;
 import com.ticketing.ticket.domain.model.Ticket;
 import com.ticketing.ticket.domain.model.TicketStatus;
@@ -46,10 +46,7 @@ import java.util.stream.Collectors;
 public class TicketService {
 
     private static final String LOCK_PREFIX    = "ticket:lock:";
-    private static final String L2_PREFIX     = "ticket:cache:";
-    private static final String L2_EVT_PREFIX = "ticket:cache:event:";
     private static final Duration LOCK_TTL    = Duration.ofSeconds(30);
-    private static final Duration L2_TTL      = Duration.ofSeconds(30);
 
     /**
      * How long a saga may legitimately hold a ticket in RESERVED status.
@@ -71,10 +68,11 @@ public class TicketService {
     private final TicketEventPublisher  eventPublisher;
     private final RedisTemplate<String, String> redisTemplate;
     private final EventRepository        eventRepository;
-    private final ObjectMapper          objectMapper;
     private final TransactionTemplate   txTemplate;
     private final PricingClient         pricingClient;
     private final EventViewCounter      viewCounter;
+    private final TicketL2Cache         l2Cache;
+    private final TicketReadThrough     readThrough;
 
     // ── CRUD ─────────────────────────────────────────────────────────────────
 
@@ -94,8 +92,7 @@ public class TicketService {
         Ticket ticket = ticketMapper.toEntity(request);
         ticket.setStatus(TicketStatus.AVAILABLE);
         TicketResponse response = ticketMapper.toResponse(ticketRepository.save(ticket));
-        // L2 evict event list
-        redisTemplate.delete(L2_EVT_PREFIX + request.getEventId());
+        l2Cache.evictEvent(request.getEventId());
         return response;
     }
 
@@ -157,7 +154,7 @@ public class TicketService {
 
         // ── 5. Persist in one shot + evict L2 event cache ────────────────────
         List<Ticket> saved = ticketRepository.saveAll(toSave);
-        redisTemplate.delete(L2_EVT_PREFIX + request.getEventId());
+        l2Cache.evictEvent(request.getEventId());
 
         log.info("Batch insert: created {} tickets for event={} section={}",
                  saved.size(), request.getEventId(), request.getSection());
@@ -215,53 +212,25 @@ public class TicketService {
     }
 
     /**
-     * Read single ticket — L1 (Caffeine) → L2 (Redis) → DB.
+     * One ticket: L1 (Caffeine) → L2 (Redis) → DB. L2 and DB are read by
+     * {@link TicketReadThrough}, which the L1 background refresh also calls.
+     *
+     * <p>sync=true: on an L1 miss, concurrent callers for the same id wait for
+     * one load instead of each running it (per pod). A hot entry rarely gets
+     * that far: it is refreshed in the background before it expires (CacheConfig).
      */
-    @Transactional(readOnly = true)
-    // sync=true: per-JVM stampede protection. On a cache miss for a hot
-    // ticketId (e.g. dozens of users opening the same ticket detail page),
-    // only ONE caller actually runs the L2/DB lookup; the rest wait for its
-    // result. Cuts N concurrent DB queries to 1 per JVM.
     @Cacheable(value = "tickets", key = "#id", sync = true)
     public TicketResponse getTicket(String id) {
-        // L2 check
-        String cached = redisTemplate.opsForValue().get(L2_PREFIX + id);
-        if (cached != null) {
-            try {
-                return objectMapper.readValue(cached, TicketResponse.class);
-            } catch (Exception e) {
-                log.warn("L2 cache deserialize failed for ticket={}", id);
-            }
-        }
-        // DB fallback
-        TicketResponse response = ticketMapper.toResponse(findOrThrow(id));
-        writeL2(L2_PREFIX + id, response);
-        return response;
+        return readThrough.ticket(id);
     }
 
     /**
-     * Read all tickets for event — L1 (Caffeine) → L2 (Redis) → DB.
+     * Every ticket of an event: L1 → L2 → DB, as {@link #getTicket}. An empty
+     * list is cached like any other answer.
      */
-    @Transactional(readOnly = true)
-    // sync=true: same per-JVM coalescing as getTicket. Browse page traffic
-    // for one event hits this; on a cold cache without sync, N readers all
-    // run the L2 + DB fan-out. Empty results are intentionally cached (no
-    // `unless`) — "no available tickets" is a stable answer for the TTL window.
     @Cacheable(value = "tickets-event", key = "#eventId", sync = true)
     public List<TicketResponse> getTicketsByEvent(String eventId) {
-        String cached = redisTemplate.opsForValue().get(L2_EVT_PREFIX + eventId);
-        if (cached != null) {
-            try {
-                return objectMapper.readValue(cached, new TypeReference<List<TicketResponse>>() {});
-            } catch (Exception e) {
-                log.warn("L2 cache deserialize failed for event={}", eventId);
-            }
-        }
-        List<TicketResponse> responses = ticketRepository.findByEventId(eventId).stream()
-                .map(ticketMapper::toResponse)
-                .collect(Collectors.toList());
-        writeL2(L2_EVT_PREFIX + eventId, responses);
-        return responses;
+        return readThrough.eventTickets(eventId);
     }
 
     @Transactional(readOnly = true)
@@ -360,7 +329,7 @@ public class TicketService {
         Ticket ticket = findOrThrow(id);
         ticketMapper.updateEntityFromRequest(request, ticket);
         TicketResponse response = ticketMapper.toResponse(ticketRepository.save(ticket));
-        evictL2(id, response.getEventId());
+        l2Cache.evict(id, response.getEventId());
         return response;
     }
 
@@ -374,7 +343,7 @@ public class TicketService {
         if (ticket.getStatus() == TicketStatus.RESERVED || ticket.getStatus() == TicketStatus.CONFIRMED) {
             throw new IllegalStateException("Cannot delete a %s ticket".formatted(ticket.getStatus()));
         }
-        evictL2(id, ticket.getEventId());
+        l2Cache.evict(id, ticket.getEventId());
         ticketRepository.delete(ticket);
     }
 
@@ -411,7 +380,7 @@ public class TicketService {
 
             ticket.release();
             ticketRepository.save(ticket);
-            evictL2(ticket.getId(), ticket.getEventId());
+            l2Cache.evict(ticket.getId(), ticket.getEventId());
 
             // Publish TicketReleasedEvent so the saga-orchestrator can react:
             // mark order as FAILED and trigger any compensation (e.g. refund if
@@ -530,7 +499,7 @@ public class TicketService {
             if (outcome.success) {
                 if (!outcome.idempotentRetry) {
                     // Real first-time write — invalidate caches so subsequent reads see fresh state
-                    evictL2(cmd.getTicketId(), outcome.eventId);
+                    l2Cache.evict(cmd.getTicketId(), outcome.eventId);
                 }
                 eventPublisher.publishReserved(new TicketReservedEvent(
                         cmd.getTraceId(), cmd.getSagaId(),
@@ -633,7 +602,7 @@ public class TicketService {
         // ── After tx commits — cache evict + Kafka publish (outside tx) ──
         if (outcome.success || outcome.idempotent) {
             if (outcome.success) {
-                evictL2(cmd.getTicketId(), outcome.eventId);
+                l2Cache.evict(cmd.getTicketId(), outcome.eventId);
                 log.info("Ticket confirmed id={} order={}", cmd.getTicketId(), cmd.getOrderId());
             } else {
                 log.info("Ticket already confirmed (idempotent retry) id={} order={}",
@@ -732,7 +701,7 @@ public class TicketService {
         });
 
         if (outcome.released) {
-            evictL2(ticketId, outcome.eventId);
+            l2Cache.evict(ticketId, outcome.eventId);
             eventPublisher.publishReleased(new TicketReleasedEvent(
                     traceId, sagaId, ticketId, orderId, outcome.eventId, reason));
             log.info("Ticket released id={} order={} reason={}", ticketId, orderId, reason);
@@ -752,31 +721,5 @@ public class TicketService {
         return ticketRepository.findById(id)
                 .orElseThrow(() -> new jakarta.persistence.EntityNotFoundException(
                         "Ticket not found: " + id));
-    }
-
-    // ── L2 Redis cache helpers ────────────────────────────────────────────────
-
-    private void writeL2(String key, Object value) {
-        try {
-            redisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(value), L2_TTL);
-        } catch (Exception e) {
-            log.warn("L2 cache write failed key={}: {}", key, e.getMessage());
-        }
-    }
-
-    /**
-     * Evict both L2 entries for a ticket — single-ticket key and event-list key.
-     * L1 (Caffeine) is evicted via @CacheEvict on the write methods.
-     * For Saga command handlers (not annotated), we evict L2 manually here.
-     */
-    private void evictL2(String ticketId, String eventId) {
-        try {
-            redisTemplate.delete(L2_PREFIX + ticketId);
-            if (eventId != null) {
-                redisTemplate.delete(L2_EVT_PREFIX + eventId);
-            }
-        } catch (Exception e) {
-            log.warn("L2 cache evict failed ticketId={}: {}", ticketId, e.getMessage());
-        }
     }
 }

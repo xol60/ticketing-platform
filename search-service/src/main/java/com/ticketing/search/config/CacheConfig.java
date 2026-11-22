@@ -1,6 +1,7 @@
 package com.ticketing.search.config;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.ticketing.common.cache.JitteredExpiry;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.EnableCaching;
 import org.springframework.cache.caffeine.CaffeineCache;
@@ -9,7 +10,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
 import java.util.List;
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
 /**
  * In-process Caffeine cache for the autocomplete /suggest endpoint.
@@ -45,7 +46,7 @@ import java.util.concurrent.TimeUnit;
  *
  * <h2>Freshness</h2>
  *
- * 60 s TTL is the worst-case staleness floor. In practice, every event
+ * 60 s ± 10 % TTL (JitteredExpiry, so at most 66 s) is the worst-case staleness floor. In practice, every event
  * change flows through {@link com.ticketing.search.kafka.EventIndexConsumer},
  * which calls {@code cache.invalidate()} after the ES upsert/delete
  * succeeds — so users see edits within Kafka-latency (~1-2 s), not 60 s.
@@ -62,7 +63,7 @@ public class CacheConfig {
     public CacheManager cacheManager() {
         var suggest = new CaffeineCache(SUGGEST_REGION,
                 Caffeine.newBuilder()
-                        .expireAfterWrite(60, TimeUnit.SECONDS)
+                        .expireAfter(JitteredExpiry.of(Duration.ofSeconds(60)))
                         .maximumSize(50_000)
                         .recordStats()      // exposes hit ratio via /actuator/metrics/cache.*
                         .build());

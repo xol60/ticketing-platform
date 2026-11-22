@@ -1,17 +1,19 @@
 package com.ticketing.order.config;
 
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.ticketing.common.cache.JitteredExpiry;
 import org.springframework.cache.CacheManager;
 import org.springframework.cache.caffeine.CaffeineCacheManager;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 
-import java.util.concurrent.TimeUnit;
+import java.time.Duration;
 
 /**
  * L1 in-process Caffeine cache configuration.
  *
- * <p>Two regions, both 60 s TTL, sharing a single Caffeine builder:
+ * <p>Two regions, both 60 s ± 10 % TTL per entry (JitteredExpiry), sharing a
+ * single Caffeine builder:
  * <ul>
  *   <li><b>orders</b> — single OrderResponse by orderId. Cached on read.
  *   <li><b>order-ticket-status</b> — per-ticketId "TAKEN" marker, the first tier
@@ -38,7 +40,7 @@ public class CacheConfig {
         var manager = new CaffeineCacheManager(ORDERS_REGION, ORDER_TICKET_STATUS_REGION);
         manager.setCaffeine(
                 Caffeine.newBuilder()
-                        .expireAfterWrite(60, TimeUnit.SECONDS)
+                        .expireAfter(JitteredExpiry.of(Duration.ofSeconds(60)))
                         .maximumSize(10_000)
                         .recordStats()
         );

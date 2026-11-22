@@ -58,6 +58,22 @@ hotness:
   flag-ttl-seconds:  120     # safety expiry on event-hot:* flag
   watchdog-enabled:  true    # set false to disable the @Scheduled tick (tests)
 
+# ── Ticket caches (see CacheConfig, TicketL2Cache) ────────────────────────────
+# L1 = Caffeine, per pod: tickets, tickets-event, event-multiplier.
+# After refresh-seconds, a read gets the cached value at once and starts one
+# background reload; after its lifetime the entry is gone. A key nobody reads is
+# never refreshed. refresh-threads caps how many reloads run at once.
+# Every lifetime is ttl × (1 ± jitter), drawn at write time, so entries written
+# together expire spread out: 30 s ± 10 % → 27–33 s.
+ticket-cache:
+  jitter: 0.10
+  l1:
+    ttl-seconds:      30
+    refresh-seconds:  20     # must be < ttl-seconds × (1 − jitter) = 27
+    refresh-threads:  2
+  l2:
+    ttl-seconds:      30
+
 # ── Downstream HTTP clients ───────────────────────────────────────────────────
 # Pricing-service is called from the public "list available tickets" endpoint to
 # fetch the per-event surge multiplier. The result is cached locally for 30s,
@@ -121,6 +137,9 @@ logging:
   level:
     com.ticketing.ticket: DEBUG
     org.hibernate.SQL: WARN
+    # A failed background refresh is logged in one line by CacheConfig; this
+    # mutes Caffeine's copy of it, a full stack trace on every attempt.
+    com.github.benmanes.caffeine.cache.BoundedLocalCache: ERROR
   pattern:
     console: "%d{HH:mm:ss.SSS} [%thread] %-5level %logger{36} traceId=%X{traceId} - %msg%n"
 
