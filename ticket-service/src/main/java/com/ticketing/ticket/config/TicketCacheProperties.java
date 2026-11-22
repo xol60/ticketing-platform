@@ -46,6 +46,17 @@ public class TicketCacheProperties {
         return l1.refreshSeconds < l1.ttlSeconds * (1 - jitter);
     }
 
+    /**
+     * Even the longest fresh period must end before the shortest lifetime, or
+     * some entries would vanish without ever being stale, and the next read
+     * would be a miss instead of a coordinated reload.
+     */
+    @AssertTrue(message = "ticket-cache.l2 needs a stale window: "
+            + "fresh-seconds × (1 + jitter) must be below ttl-seconds × (1 − jitter)")
+    public boolean isL2StaleWindowOpen() {
+        return l2.freshSeconds * (1 + jitter) < l2.ttlSeconds * (1 - jitter);
+    }
+
     /** The in-process Caffeine caches: tickets, tickets-event, event-multiplier. */
     @Getter
     @Setter
@@ -75,17 +86,42 @@ public class TicketCacheProperties {
         }
     }
 
-    /** The Redis cache shared by all pods: ticket:cache:*. */
+    /**
+     * The Redis cache shared by all pods. An entry is fresh, then stale, then
+     * gone; see {@link com.ticketing.ticket.cache.TicketL2Cache}.
+     */
     @Getter
     @Setter
     public static class L2 {
 
-        /** Lifetime before jitter. */
+        /** Younger than this (before jitter), an entry is served as is. */
         @Positive
-        private int ttlSeconds = 30;
+        private int freshSeconds = 30;
+
+        /**
+         * Lifetime in Redis (before jitter). Between fresh and this, the entry
+         * is stale: still served, while one pod reloads it.
+         */
+        @Positive
+        private int ttlSeconds = 90;
+
+        /**
+         * How long one pod keeps the right to reload one stale entry. Must be
+         * longer than a reload takes, or a second pod may start one too.
+         */
+        @Positive
+        private int refreshLockMillis = 3_000;
+
+        public Duration fresh() {
+            return Duration.ofSeconds(freshSeconds);
+        }
 
         public Duration ttl() {
             return Duration.ofSeconds(ttlSeconds);
+        }
+
+        public Duration refreshLock() {
+            return Duration.ofMillis(refreshLockMillis);
         }
     }
 }

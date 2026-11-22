@@ -45,12 +45,29 @@ A Release can never overtake an in-flight Confirm because they share the partiti
 
 ### Two-layer caching for hot reads
 
-| Layer | Technology            | Scope         | TTL  |
-| ----- | --------------------- | ------------- | ---- |
-| L1    | Caffeine (in-process) | per-instance  | 30 s |
-| L2    | Redis                 | cross-instance | 30 s |
+| Layer | Technology            | Scope          | Lifetime (± 10 % jitter)                       |
+| ----- | --------------------- | -------------- | ---------------------------------------------- |
+| L1    | Caffeine (in-process) | per-instance   | 30 s; refreshed in the background from 20 s     |
+| L2    | Redis (`ticket:cache:v2:*`) | cross-instance | fresh 30 s, then stale until 90 s          |
 
-Read path: L1 → L2 → PostgreSQL slave. Every write evicts both L1 and L2.
+Read path: L1 → L2 → PostgreSQL slave. Settings: `ticket-cache.*` in
+`application.yml`; code: `CacheConfig`, `TicketReadThrough`, `TicketL2Cache`.
+
+- **L1 refresh ahead.** From 20 s, a read still gets the cached value at once
+  and starts one background reload (2 dedicated threads), so a hot key is
+  replaced before it expires and no request waits for it. A failed reload keeps
+  the old value until it expires; a key nobody reads just expires.
+- **Jitter.** Every lifetime is drawn from ± 10 % when written, so entries loaded
+  together (after a restart) do not all expire together. Reads never extend it.
+- **L2 fresh / stale / gone.** Fresh: served. Stale: the first reader on any pod
+  to take `ticket:cache-lock:{key}` (SET NX, one try, no waiting) reloads it;
+  everyone else gets the stale value at once, so all pods together reload a
+  stale key once. Gone: the reader loads it (at most once per pod).
+- **Eviction.** `createTicket`, `updateTicket` and `deleteTicket` evict L1 and L2.
+  The saga handlers (reserve / confirm / release) and the stuck-reservation
+  watchdog evict L2 only; L1 catches up through its refresh, within ~20–33 s.
+  Correctness does not depend on the cache: the Redis NX lock and `@Version`
+  below guard every reservation.
 
 ### Concurrency protection — three independent layers
 
@@ -143,7 +160,7 @@ saga-orchestrator → ticket.cmd (TicketReserveCommand)
   ├─ check event.isOpenForSales()
   ├─ ticket.reserve(orderId, userId, facePrice)   — @Version++
   ├─ save ticket  → INSERT enforces UNIQUE partial seat index
-  ├─ evict L1 + L2 cache
+  ├─ evict L2 cache (L1 catches up through its refresh)
   ├─ publish ticket.reserved
   └─ release Redis lock
 ```

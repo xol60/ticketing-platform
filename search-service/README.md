@@ -73,7 +73,7 @@ layers cooperate to keep Elasticsearch from being hammered.
 | UI    | 300 ms debounce + `AbortSignal` cancellation on each new keystroke | Stops "c → co → col" from leaving three parallel ES queries open |
 | UI    | React Query `staleTime: 60 s` | Back-spacing and re-typing the same prefix is a free in-memory hit |
 | Gateway | Per-path rate-limit override (60 r/s vs the default 20 r/s) | Autocomplete-friendly while still well below nginx's 200 r/s per-IP |
-| Service | Caffeine `search-suggest` cache (60 s TTL, 50 000 entries, W-TinyLFU eviction) | Repeat queries for the same prefix never reach ES |
+| Service | Caffeine `search-suggest` cache (60 s ± 10 % TTL, 50 000 entries, W-TinyLFU eviction) | Repeat queries for the same prefix never reach ES |
 
 Two SpEL guards keep the server cache clean:
 

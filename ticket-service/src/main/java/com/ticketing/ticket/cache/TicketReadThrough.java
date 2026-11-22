@@ -9,11 +9,10 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
-import java.util.Optional;
 
 /**
- * How an L1 entry is built: from L2 if it has it, else from the database
- * (and then written to L2).
+ * How an L1 entry is built: through L2, which serves it or reloads it from
+ * the database (see {@link TicketL2Cache} for when it does which).
  *
  * <p>An L1 entry is built in two places, and both call this class:
  * <ul>
@@ -36,28 +35,20 @@ public class TicketReadThrough {
     /** @throws EntityNotFoundException if the ticket does not exist */
     @Transactional(readOnly = true)
     public TicketResponse ticket(String ticketId) {
-        Optional<TicketResponse> cached = l2.ticket(ticketId);
-        if (cached.isPresent()) {
-            return cached.get();
-        }
-        TicketResponse ticket = ticketRepository.findById(ticketId)
+        TicketResponse ticket = l2.ticket(ticketId, () -> ticketRepository.findById(ticketId)
                 .map(ticketMapper::toResponse)
-                .orElseThrow(() -> new EntityNotFoundException("Ticket not found: " + ticketId));
-        l2.putTicket(ticketId, ticket);
+                .orElse(null));
+        if (ticket == null) {
+            throw new EntityNotFoundException("Ticket not found: " + ticketId);
+        }
         return ticket;
     }
 
     /** An empty list is a valid answer (no tickets yet) and is cached like any other. */
     @Transactional(readOnly = true)
     public List<TicketResponse> eventTickets(String eventId) {
-        Optional<List<TicketResponse>> cached = l2.eventTickets(eventId);
-        if (cached.isPresent()) {
-            return cached.get();
-        }
-        List<TicketResponse> tickets = ticketRepository.findByEventId(eventId).stream()
+        return l2.eventTickets(eventId, () -> ticketRepository.findByEventId(eventId).stream()
                 .map(ticketMapper::toResponse)
-                .toList();
-        l2.putEventTickets(eventId, tickets);
-        return tickets;
+                .toList());
     }
 }

@@ -71,8 +71,13 @@ ticket-cache:
     ttl-seconds:      30
     refresh-seconds:  20     # must be < ttl-seconds × (1 − jitter) = 27
     refresh-threads:  2
+  # L2 = Redis, shared by all pods. Fresh: served. Stale (fresh..ttl): served,
+  # and the first reader to take the reload lock reloads it, once for all pods;
+  # nobody waits for it. Gone: the reader loads it. See TicketL2Cache.
   l2:
-    ttl-seconds:      30
+    fresh-seconds:        30
+    ttl-seconds:          90   # fresh × (1 + jitter) must be < ttl × (1 − jitter)
+    refresh-lock-millis:  3000 # longer than one reload takes
 
 # ── Downstream HTTP clients ───────────────────────────────────────────────────
 # Pricing-service is called from the public "list available tickets" endpoint to
