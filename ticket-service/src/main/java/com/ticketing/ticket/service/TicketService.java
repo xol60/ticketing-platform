@@ -38,6 +38,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 
 @Slf4j
@@ -407,8 +408,9 @@ public class TicketService {
      *
      * <h3>Two-layer non-blocking concurrency control</h3>
      * <ol>
-     *   <li><b>Redis SETNX</b> — fast-fail under contention without touching the DB.
-     *       Two pods racing for the same ticket: one wins, the other returns in &lt;1 ms with
+     *   <li><b>Redis SETNX</b> — fast-fail under contention without writing to the DB.
+     *       Two pods racing for the same ticket: one wins, the other reads the ticket once
+     *       (to rule out a redelivery of the winner's own command) and returns
      *       {@link ErrorCode#TICKET_LOCK_CONFLICT}.</li>
      *   <li><b>JPA {@code @Version}</b> — non-blocking safety net. If a writer somehow
      *       slips past the Redis gate (Redis outage, expired key mid-flight, direct SQL),
@@ -445,6 +447,28 @@ public class TicketService {
                         cmd.getSagaId());
                 return;
             }
+
+            // ── Idempotency check #3 — not getting the lock does not mean the ticket
+            //   is not ours. A redelivery of a command that already succeeded can find
+            //   the lock held by another saga, or find it gone between SETNX and GET
+            //   above. Only the database knows the owner. Read through txTemplate (a
+            //   read-write transaction) so the read goes to master: a readOnly one may
+            //   be routed to the replica, which can lag behind the reservation.
+            Ticket current = txTemplate.execute(status ->
+                    ticketRepository.findById(cmd.getTicketId()).orElse(null));
+            if (current != null
+                    && cmd.getOrderId().equals(current.getLockedByOrderId())
+                    && (current.getStatus() == TicketStatus.RESERVED
+                        || current.getStatus() == TicketStatus.CONFIRMED)) {
+                log.info("Redelivered ReserveCommand for a ticket this order already holds — republishing reserved sagaId={} status={}",
+                        cmd.getSagaId(), current.getStatus());
+                eventPublisher.publishReserved(new TicketReservedEvent(
+                        cmd.getTraceId(), cmd.getSagaId(),
+                        cmd.getTicketId(), cmd.getOrderId(),
+                        cmd.getUserId(), current.getEventId(), current.getLockedPrice()));
+                return;
+            }
+
             log.warn("Could not acquire lock for ticket={} saga={} (held by {})",
                     cmd.getTicketId(), cmd.getSagaId(), currentHolder);
             eventPublisher.publishReleased(new TicketReleasedEvent(
@@ -455,8 +479,18 @@ public class TicketService {
 
         try {
             // ── Tight DB transaction — read + validate + UPDATE only ──────
-            ReserveOutcome outcome = txTemplate.execute(status -> {
+            // The version check makes the transaction itself fail, so it is caught
+            // outside execute(): TransactionTemplate has rolled it back by then.
+            // Caught inside, the transaction would already be marked rollback-only
+            // and the commit would throw UnexpectedRollbackException instead.
+            AtomicReference<String> eventIdRead = new AtomicReference<>();
+            ReserveOutcome outcome;
+            try {
+              outcome = txTemplate.execute(status -> {
                 Ticket ticket = ticketRepository.findById(cmd.getTicketId()).orElse(null);
+                if (ticket != null) {
+                    eventIdRead.set(ticket.getEventId());
+                }
 
                 // ── Idempotency check #2 — Kafka redelivery after the first delivery
                 //   already committed but the consumer crashed before sending the manual
@@ -484,16 +518,15 @@ public class TicketService {
 
                 java.time.Instant deadline = java.time.Instant.now().plus(RESERVATION_TIMEOUT);
                 ticket.reserve(cmd.getOrderId(), cmd.getUserId(), ticket.getFacePrice(), deadline);
-
-                try {
-                    ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
-                } catch (OptimisticLockingFailureException e) {
-                    log.warn("Optimistic lock conflict on reserve ticket={} saga={}: {}",
-                            cmd.getTicketId(), cmd.getSagaId(), e.getMessage());
-                    return ReserveOutcome.fail(ticket.getEventId(), ErrorCode.TICKET_UNAVAILABLE.name());
-                }
+                ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
                 return ReserveOutcome.success(ticket.getEventId(), ticket.getLockedPrice(), deadline);
-            });
+              });
+            } catch (OptimisticLockingFailureException e) {
+                // Another writer changed the row after we read it: the ticket is not ours.
+                log.warn("Optimistic lock conflict on reserve ticket={} saga={}: {}",
+                        cmd.getTicketId(), cmd.getSagaId(), e.getMessage());
+                outcome = ReserveOutcome.fail(eventIdRead.get(), ErrorCode.TICKET_UNAVAILABLE.name());
+            }
 
             // ── After tx commits — cache evict + Kafka publish (outside tx) ──
             if (outcome.success) {
@@ -569,8 +602,16 @@ public class TicketService {
      */
     public void handleConfirmCommand(TicketConfirmCommand cmd) {
         // ── Tight DB transaction — read + status check + UPDATE only ──────
-        ConfirmOutcome outcome = txTemplate.execute(status -> {
+        // Version conflict caught outside execute(), for the reason given in
+        // handleReserveCommand.
+        AtomicReference<String> eventIdRead = new AtomicReference<>();
+        ConfirmOutcome outcome;
+        try {
+          outcome = txTemplate.execute(status -> {
             Ticket ticket = ticketRepository.findById(cmd.getTicketId()).orElse(null);
+            if (ticket != null) {
+                eventIdRead.set(ticket.getEventId());
+            }
 
             // Idempotency: already confirmed by THIS order — Kafka may have re-delivered
             if (ticket != null
@@ -589,15 +630,14 @@ public class TicketService {
             }
 
             ticket.confirm(cmd.getOrderId());
-            try {
-                ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
-            } catch (OptimisticLockingFailureException e) {
-                log.warn("Optimistic lock conflict on confirm ticket={} saga={}: {}",
-                        cmd.getTicketId(), cmd.getSagaId(), e.getMessage());
-                return ConfirmOutcome.fail(ticket.getEventId(), "OPTIMISTIC_LOCK");
-            }
+            ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
             return ConfirmOutcome.success(ticket.getEventId(), ticket.getLockedByUserId());
-        });
+          });
+        } catch (OptimisticLockingFailureException e) {
+            log.warn("Optimistic lock conflict on confirm ticket={} saga={}: {}",
+                    cmd.getTicketId(), cmd.getSagaId(), e.getMessage());
+            outcome = ConfirmOutcome.fail(eventIdRead.get(), "OPTIMISTIC_LOCK");
+        }
 
         // ── After tx commits — cache evict + Kafka publish (outside tx) ──
         if (outcome.success || outcome.idempotent) {
@@ -678,27 +718,32 @@ public class TicketService {
      */
     private void releaseTicket(String ticketId, String orderId,
                                 String traceId, String sagaId, String reason) {
-        ReleaseOutcome outcome = txTemplate.execute(status -> {
+        // Version conflict caught outside execute(), for the reason given in
+        // handleReserveCommand.
+        AtomicReference<String> eventIdRead = new AtomicReference<>();
+        ReleaseOutcome outcome;
+        try {
+          outcome = txTemplate.execute(status -> {
             Ticket ticket = ticketRepository.findById(ticketId).orElse(null);
 
             if (ticket == null) {
                 return ReleaseOutcome.skipped("NOT_FOUND", null);
             }
+            eventIdRead.set(ticket.getEventId());
             if (ticket.getStatus() != TicketStatus.RESERVED
                     || !orderId.equals(ticket.getLockedByOrderId())) {
                 return ReleaseOutcome.skipped("STATE_MISMATCH:" + ticket.getStatus(), ticket.getEventId());
             }
 
             ticket.release();
-            try {
-                ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
-            } catch (OptimisticLockingFailureException e) {
-                // Concurrent writer already changed the row. Release goal achieved either
-                // way (ticket is no longer RESERVED by this order). Idempotent.
-                return ReleaseOutcome.skipped("OPTIMISTIC_LOCK", ticket.getEventId());
-            }
+            ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
             return ReleaseOutcome.released(ticket.getEventId());
-        });
+          });
+        } catch (OptimisticLockingFailureException e) {
+            // Concurrent writer already changed the row. Release goal achieved either
+            // way (ticket is no longer RESERVED by this order). Idempotent.
+            outcome = ReleaseOutcome.skipped("OPTIMISTIC_LOCK", eventIdRead.get());
+        }
 
         if (outcome.released) {
             l2Cache.evict(ticketId, outcome.eventId);
