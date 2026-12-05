@@ -19,6 +19,8 @@ import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.redis.core.RedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.data.redis.core.script.RedisScript;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -42,6 +44,21 @@ public class OrderService {
      *  POST acceptance and the saga's authoritative SETNX on ticket:lock. */
     private static final String   INTENT_LOCK_PREFIX = "order-intent:";
     private static final Duration INTENT_LOCK_TTL    = Duration.ofSeconds(5);
+
+    /**
+     * Deletes the intent lock only if it still holds the caller's token, in one
+     * step on the Redis server. A checkout that outlived the TTL has lost the
+     * lock, possibly to another buyer; a plain DEL would remove theirs. GET then
+     * DEL from Java would leave a gap between the two calls for the same thing
+     * to happen. Returns 1 if deleted, 0 if the lock was no longer ours.
+     */
+    private static final RedisScript<Long> RELEASE_IF_OWNER = new DefaultRedisScript<>(
+            "if redis.call('get', KEYS[1]) == ARGV[1] then "
+          + "  return redis.call('del', KEYS[1]) "
+          + "else "
+          + "  return 0 "
+          + "end",
+            Long.class);
 
     private final OrderRepository         orderRepository;
     private final OrderMapper             orderMapper;
@@ -98,9 +115,11 @@ public class OrderService {
         // The 5 s TTL covers the ~ms window until the saga's own SETNX on
         // ticket:lock takes authoritative ownership; TicketStateConsumer
         // proactively deletes this key on ticket.reserved to free it sooner.
-        String intentKey = INTENT_LOCK_PREFIX + ticketId;
+        // The token says whose lock it is, so a failing checkout releases only its own.
+        String intentKey   = INTENT_LOCK_PREFIX + ticketId;
+        String intentToken = UUID.randomUUID().toString();
         Boolean acquired = redisTemplate.opsForValue()
-                .setIfAbsent(intentKey, UUID.randomUUID().toString(), INTENT_LOCK_TTL);
+                .setIfAbsent(intentKey, intentToken, INTENT_LOCK_TTL);
         if (!Boolean.TRUE.equals(acquired)) {
             throw new IllegalStateException(
                     "Ticket " + ticketId + " has a pending checkout — try again in a moment.");
@@ -121,13 +140,10 @@ public class OrderService {
             boolean queueAllowed = queueAccessFuture.join();
 
             if (!eventOpen) {
-                // Release intent lock so a corrected request from another user isn't blocked.
-                redisTemplate.delete(intentKey);
                 throw new IllegalStateException(
                         "Event is not open for sales for ticket: " + ticketId);
             }
             if (!queueAllowed) {
-                redisTemplate.delete(intentKey);
                 throw new IllegalStateException(
                         "A different user currently holds the exclusive purchase window for ticket: "
                         + ticketId
@@ -136,15 +152,33 @@ public class OrderService {
 
             return createOrderInner(userId, traceId, request);
         } catch (RuntimeException e) {
-            // Anything else (DB error, publisher failure) — release the lock so
-            // a retry isn't gated for 5 s on stale state.
-            redisTemplate.delete(intentKey);
+            // Any failure — a guard said no, a DB error, a publisher failure —
+            // gives the lock back, so the next buyer is not gated for 5 s by a
+            // checkout that no longer exists.
+            releaseIntentLock(intentKey, intentToken);
             throw e;
         }
         // Note: on the SUCCESS path the intent-lock is NOT deleted here. It
         // will be released by TicketStateConsumer when ticket.reserved arrives
         // (typically ms after this method returns), or by its 5 s TTL as a
         // last-resort safety net.
+    }
+
+    /**
+     * Gives back the intent lock if it is still ours. Best effort: if Redis
+     * fails here, the 5 s TTL clears the lock, and the caller's own exception
+     * is the one worth reporting, not this one.
+     */
+    private void releaseIntentLock(String intentKey, String intentToken) {
+        try {
+            Long deleted = redisTemplate.execute(RELEASE_IF_OWNER, List.of(intentKey), intentToken);
+            if (!Long.valueOf(1L).equals(deleted)) {
+                log.info("Intent lock {} was no longer ours (TTL expired, possibly taken by another buyer) — left in place",
+                        intentKey);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not release intent lock {}; its TTL will: {}", intentKey, e.getMessage());
+        }
     }
 
     /** Original Order creation body, extracted so the fast-fail wrapper above can stay readable. */
