@@ -705,6 +705,16 @@ public class TicketService {
                 .build();
     }
 
+    /**
+     * Sold tickets (RESERVED + CONFIRMED) per event, for pricing-service's demand
+     * factor. Read-only, so it may be served by the replica: a lag of a moment is
+     * harmless to a figure that is recalculated every 30 s.
+     */
+    @Transactional(readOnly = true)
+    public java.util.Map<String, Long> countSoldTicketsByEvent() {
+        return ticketRepository.countSoldTicketsByEvent();
+    }
+
     // ── Internal helpers ────────────────────────────────────────────────────
 
     /**

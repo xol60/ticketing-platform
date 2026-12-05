@@ -13,6 +13,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @RestController
 @RequiredArgsConstructor
@@ -118,5 +119,14 @@ public class EventController {
     @GetMapping("/internal/tickets/{ticketId}/event-status")
     public EventStatusResponse getStatusByTicket(@PathVariable String ticketId) {
         return ticketService.getEventStatusByTicketId(ticketId);
+    }
+
+    /**
+     * Sold tickets per event, {@code {"<eventId>": <count>, ...}} — used by
+     * pricing-service for its demand factor. Events with none sold are absent.
+     */
+    @GetMapping("/internal/events/sold-ticket-counts")
+    public Map<String, Long> getSoldTicketCounts() {
+        return ticketService.countSoldTicketsByEvent();
     }
 }

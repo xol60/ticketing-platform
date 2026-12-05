@@ -6,10 +6,12 @@ import com.ticketing.pricing.config.ClientProperties;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
 
 import java.math.BigDecimal;
+import java.util.Map;
 
 
 /**
@@ -111,6 +113,30 @@ public class TicketValidationClient {
                     eventId, e.getMessage());
             throw new IllegalStateException("Cannot resolve event owner — ticket-service unavailable");
         }
+    }
+
+    /**
+     * Sold tickets per event (RESERVED + CONFIRMED), counted by ticket-service
+     * from its own table. Events with none sold are absent from the map.
+     *
+     * @throws IllegalStateException if ticket-service cannot answer. Callers must
+     *         not read that as "nothing sold": it would drop every surge to 1.0.
+     */
+    public Map<String, Long> getSoldTicketCounts() {
+        Map<String, Long> counts;
+        try {
+            counts = ticketService.call(rc -> rc.get()
+                    .uri("/internal/events/sold-ticket-counts")
+                    .retrieve()
+                    .body(new ParameterizedTypeReference<Map<String, Long>>() { }));
+        } catch (Exception e) {
+            log.error("ticket-service unreachable when fetching sold ticket counts: {}", e.getMessage());
+            throw new IllegalStateException("Cannot fetch sold ticket counts — ticket-service unavailable");
+        }
+        if (counts == null) {
+            throw new IllegalStateException("Empty response from ticket-service for sold ticket counts");
+        }
+        return counts;
     }
 
     /** Minimal projection of the event-status payload — only the owner matters here. */

@@ -27,8 +27,12 @@ PricingController
   └─ PricingService
         ├─ createRule / getRule / updateRule       [CRUD on EventPriceRule]
         ├─ lockPrice(cmd)                          [saga command handler]
-        ├─ recalculatePrices()                     [@Scheduled fixedDelay=30s]
+        ├─ recalculatePrices(soldByEvent)          [called by PriceRecalculationJob]
         └─ getEffectivePrice(ticketId)             [REST + SSE feed]
+
+PriceRecalculationJob                            [@Scheduled fixedDelay=30s]
+  ├─ GET ticket-service /internal/events/sold-ticket-counts
+  └─ PricingService.recalculatePrices(counts)    (skipped if ticket-service is down)
 
 PricingCommandConsumer (Kafka)
   └─ pricing.lock.cmd → lockPrice()
@@ -41,6 +45,8 @@ multiplier = 1.0 + (maxSurge - 1.0) × demandFactor × timeFactor
 multiplier = clamp(multiplier, 1.0, maxSurge)
 
 demandFactor = soldTickets / totalTickets
+soldTickets  = RESERVED + CONFIRMED tickets of the event, counted by ticket-service
+               every 30 s (capped at totalTickets)
 timeFactor   = 1.10 if hoursToEvent < 24 else 1.0
 ```
 
@@ -166,7 +172,7 @@ idx_price_history_event_time    ON (event_id, valid_from, valid_to)
 Client: GET /api/pricing/events/{eventId}/stream
   └─ SseEmitter registered for that eventId
 
-recalculatePrices() (scheduled every 30s)
+PriceRecalculationJob → recalculatePrices(counts) (every 30s)
   └─ if multiplier changed → publish PriceUpdatedEvent on price.updated
   └─ push to all SseEmitters subscribed to that eventId
 ```
@@ -181,4 +187,5 @@ immediately to the browser instead of being buffered.
 - **PostgreSQL** (`pricing_db`) — rules + price history + partial indexes
 - **Redis** — caching layer for hot rule lookups (Caffeine L1 + Redis L2)
 - **Kafka** — command in / events out
-- **ticket-service** — HTTP call to fetch face price + eventId for a given ticketId (cached 10 min)
+- **ticket-service** — HTTP call to fetch face price + eventId for a given ticketId (cached 10 min),
+  and sold-ticket counts per event for the 30 s surge recalculation

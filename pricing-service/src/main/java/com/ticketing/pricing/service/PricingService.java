@@ -20,7 +20,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.CachePut;
 import org.springframework.cache.annotation.Cacheable;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -29,6 +28,7 @@ import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -207,19 +207,36 @@ public class PricingService {
 
     // ── Dynamic pricing ───────────────────────────────────────────────────────
 
-    @Scheduled(fixedDelay = 30_000)
+    /**
+     * Applies sold-ticket counts to every rule and recalculates its surge.
+     *
+     * <p>Called every 30 s by {@link PriceRecalculationJob}, which fetches the
+     * counts from ticket-service first. The HTTP call stays outside this
+     * transaction, so no DB connection is held while waiting on the network.
+     *
+     * <p>This is the only writer of {@code soldTickets}. A count above the rule's
+     * {@code totalTickets} is capped at it: demand cannot exceed 100%, and the
+     * column's CHECK constraint would reject the row. The rules are managed
+     * entities, so a changed count or demand factor is written at commit even
+     * when the multiplier stays the same.
+     *
+     * @param soldByEvent sold tickets per eventId; an event that is absent has sold none
+     */
     @Transactional
-    public void recalculatePrices() {
+    public void recalculatePrices(Map<String, Long> soldByEvent) {
         log.debug("Starting price recalculation cycle");
         List<EventPriceRule> rules = repository.findAll();
 
         for (EventPriceRule rule : rules) {
+            long sold = soldByEvent.getOrDefault(rule.getEventId(), 0L);
+            rule.setSoldTickets((int) Math.min(sold, rule.getTotalTickets()));
+
             double newDemandFactor = computeDemandFactor(rule);
             BigDecimal newMultiplier = calculateSurgeMultiplier(rule, newDemandFactor);
+            rule.setDemandFactor(newDemandFactor);
 
             if (newMultiplier.compareTo(rule.getSurgeMultiplier()) != 0) {
                 rule.setSurgeMultiplier(newMultiplier);
-                rule.setDemandFactor(newDemandFactor);
                 repository.save(rule);
 
                 writeHistory(rule.getEventId(), newMultiplier, "DEMAND");

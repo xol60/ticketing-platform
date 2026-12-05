@@ -1,7 +1,6 @@
 package com.ticketing.pricing.kafka;
 
 import com.ticketing.common.events.*;
-import com.ticketing.pricing.domain.repository.EventPriceRuleRepository;
 import com.ticketing.pricing.service.PricingService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -10,13 +9,22 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.support.Acknowledgment;
 import org.springframework.stereotype.Component;
 
+/**
+ * Saga commands for pricing-service.
+ *
+ * <p>Sold-ticket counts used to be kept here, +1 on {@code ticket.reserved} and
+ * -1 on {@code ticket.released}. Those updates never ran (no transaction), and
+ * once running they would have drifted: losing sagas also publish
+ * {@code ticket.released}, retries republish {@code ticket.reserved}, and
+ * Kafka redelivers. {@link com.ticketing.pricing.service.PriceRecalculationJob}
+ * now reads the counts from ticket-service instead.
+ */
 @Component
 @RequiredArgsConstructor
 @Slf4j
 public class PricingCommandConsumer {
 
-    private final PricingService            pricingService;
-    private final EventPriceRuleRepository  ruleRepository;
+    private final PricingService pricingService;
 
     @KafkaListener(
             topics = Topics.PRICING_LOCK_CMD,
@@ -37,42 +45,6 @@ public class PricingCommandConsumer {
         } catch (Exception e) {
             log.error("Error processing PriceLockCommand: {}", e.getMessage(), e);
             // Do not ack — retry
-        }
-    }
-
-    @KafkaListener(
-            topics = Topics.TICKET_RESERVED,
-            groupId = "pricing-service-ticket-reserved",
-            containerFactory = "kafkaListenerContainerFactory"
-    )
-    public void onTicketReserved(ConsumerRecord<String, DomainEvent> record, Acknowledgment ack) {
-        try {
-            if (record.value() instanceof TicketReservedEvent e && e.getEventId() != null) {
-                ruleRepository.incrementSoldTickets(e.getEventId());
-                log.debug("soldTickets++ for eventId={} ticketId={}", e.getEventId(), e.getTicketId());
-            }
-            ack.acknowledge();
-        } catch (Exception e) {
-            log.error("Error processing TicketReservedEvent for soldTickets: {}", e.getMessage(), e);
-            ack.acknowledge();
-        }
-    }
-
-    @KafkaListener(
-            topics = Topics.TICKET_RELEASED,
-            groupId = "pricing-service-ticket-released",
-            containerFactory = "kafkaListenerContainerFactory"
-    )
-    public void onTicketReleased(ConsumerRecord<String, DomainEvent> record, Acknowledgment ack) {
-        try {
-            if (record.value() instanceof TicketReleasedEvent e && e.getEventId() != null) {
-                ruleRepository.decrementSoldTickets(e.getEventId());
-                log.debug("soldTickets-- for eventId={} ticketId={}", e.getEventId(), e.getTicketId());
-            }
-            ack.acknowledge();
-        } catch (Exception e) {
-            log.error("Error processing TicketReleasedEvent for soldTickets: {}", e.getMessage(), e);
-            ack.acknowledge();
         }
     }
 }

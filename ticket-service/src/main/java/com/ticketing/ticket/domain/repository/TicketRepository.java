@@ -8,7 +8,11 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
 import java.math.BigDecimal;
+import java.util.Collection;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
 
 public interface TicketRepository extends JpaRepository<Ticket, String> {
 
@@ -55,6 +59,37 @@ public interface TicketRepository extends JpaRepository<Ticket, String> {
         BigDecimal getMinPrice();
         BigDecimal getMaxPrice();
         long getTicketCount();
+    }
+
+    /**
+     * Sold tickets per event: RESERVED (a checkout holds it) plus CONFIRMED
+     * (paid). This is what pricing-service has always meant by "sold" — demand,
+     * counted from the moment a buyer holds the seat. Events with none sold are
+     * absent from the map, not present with zero.
+     *
+     * <p>Read by pricing-service on every surge recalculation. The ticket table
+     * is the one place that knows; counting events elsewhere drifts.
+     */
+    default Map<String, Long> countSoldTicketsByEvent() {
+        return countTicketsByEvent(EnumSet.of(TicketStatus.RESERVED, TicketStatus.CONFIRMED))
+                .stream()
+                .collect(Collectors.toMap(EventTicketCount::getEventId, EventTicketCount::getTickets));
+    }
+
+    /** One row per event that has at least one ticket in {@code statuses}. */
+    @Query("""
+            SELECT t.eventId AS eventId,
+                   COUNT(t)  AS tickets
+              FROM Ticket t
+             WHERE t.status IN :statuses
+             GROUP BY t.eventId
+            """)
+    List<EventTicketCount> countTicketsByEvent(@Param("statuses") Collection<TicketStatus> statuses);
+
+    /** Projection for {@link #countTicketsByEvent(Collection)}. */
+    interface EventTicketCount {
+        String getEventId();
+        long getTickets();
     }
 
     /**
