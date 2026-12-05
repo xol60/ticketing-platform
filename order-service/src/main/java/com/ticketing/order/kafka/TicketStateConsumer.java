@@ -16,8 +16,12 @@ import org.springframework.stereotype.Component;
 
 /**
  * Subscribes to ticket-state events so order-service's local
- * {@link TicketStatusCache} mirrors ticket-service's authoritative state
- * across pods.
+ * {@link TicketStatusCache} mirrors ticket-service's authoritative state.
+ * Every pod keeps its own cache, so every pod must hear every event: each pod
+ * reads these topics in a consumer group of its own (see {@link #THIS_POD_ONLY}).
+ * With N pods each event is handled N times, which is harmless — marking a
+ * ticket and deleting the intent lock give the same result however often they
+ * run.
  *
  * <h3>Cache transitions</h3>
  * <ul>
@@ -45,10 +49,31 @@ public class TicketStateConsumer {
 
     private static final String INTENT_LOCK_PREFIX = "order-intent:";
 
+    /**
+     * A consumer group of this pod's own. Kafka hands every event to every group,
+     * but splits a group's events among its members. With the shared
+     * "order-service" group each ticket event reached one pod only, and the other
+     * pods' caches never heard of it. {@code ${random.uuid}} is resolved when the
+     * listener is registered, so each pod (and each of the three listeners)
+     * starts with a fresh group. Empty groups left by restarted pods are deleted
+     * by Kafka once {@code offsets.retention.minutes} passes (7 days by default).
+     */
+    private static final String THIS_POD_ONLY = "order-service-ticket-state-${random.uuid}";
+
+    /**
+     * A fresh group has no committed offset. Start from now, not from the
+     * earliest event Kafka still holds (KafkaConfig's default): replaying days
+     * of reserved / confirmed / released events, spread over three topics with
+     * no order between them, would rebuild the wrong state. The cache only needs
+     * what happens from here on; anything older is covered by layers 2 to 5.
+     */
+    private static final String FROM_NOW_ON = "auto.offset.reset=latest";
+
     private final TicketStatusCache   ticketStatusCache;
     private final StringRedisTemplate redisTemplate;
 
-    @KafkaListener(topics = Topics.TICKET_RESERVED, groupId = "order-service",
+    @KafkaListener(topics = Topics.TICKET_RESERVED, groupId = THIS_POD_ONLY,
+                   properties = FROM_NOW_ON,
                    containerFactory = "kafkaListenerContainerFactory")
     public void onTicketReserved(ConsumerRecord<String, DomainEvent> record, Acknowledgment ack) {
         try {
@@ -67,7 +92,8 @@ public class TicketStateConsumer {
         }
     }
 
-    @KafkaListener(topics = Topics.TICKET_CONFIRMED, groupId = "order-service",
+    @KafkaListener(topics = Topics.TICKET_CONFIRMED, groupId = THIS_POD_ONLY,
+                   properties = FROM_NOW_ON,
                    containerFactory = "kafkaListenerContainerFactory")
     public void onTicketConfirmed(ConsumerRecord<String, DomainEvent> record, Acknowledgment ack) {
         try {
@@ -82,7 +108,8 @@ public class TicketStateConsumer {
         }
     }
 
-    @KafkaListener(topics = Topics.TICKET_RELEASED, groupId = "order-service",
+    @KafkaListener(topics = Topics.TICKET_RELEASED, groupId = THIS_POD_ONLY,
+                   properties = FROM_NOW_ON,
                    containerFactory = "kafkaListenerContainerFactory")
     public void onTicketReleased(ConsumerRecord<String, DomainEvent> record, Acknowledgment ack) {
         try {

@@ -318,7 +318,8 @@ POST /api/orders {ticketId, requestedPrice}
    │
    ├─► Tier 1 — local Caffeine "order-ticket-status" (per-pod, µs)
    │     populated by TicketStateConsumer subscribing to ticket.reserved
-   │     / confirmed / released. cross-pod convergence at Kafka latency.
+   │     / confirmed / released, each pod in its own consumer group
+   │     (from latest), so every pod hears every event at Kafka latency.
    │     hit → 409 immediately (no DB, no Kafka)
    │
    ├─► Tier 2 — Redis SETNX "order-intent:{ticketId}" (cross-pod, ~0.5ms)
