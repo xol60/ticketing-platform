@@ -92,6 +92,27 @@ gateway:
     - /api/auth/**
 ```
 
+Spring Cloud Gateway's own settings (Gateway 4.3, Spring Cloud 2025.0) sit
+under `spring.cloud.gateway.server.webflux` — the old `spring.cloud.gateway.*`
+names are deprecated:
+
+```yaml
+spring.cloud.gateway.server.webflux:
+  httpclient:
+    connect-timeout: 5000
+    response-timeout: 30s
+  trusted-proxies: ${GATEWAY_TRUSTED_PROXIES:<private and loopback addresses>}
+  globalcors:
+    corsConfigurations:
+      "[/**]":
+        allowedOriginPatterns: ${GATEWAY_CORS_ALLOWED_ORIGINS:http://localhost:[*],http://127.0.0.1:[*]}
+```
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `GATEWAY_TRUSTED_PROXIES` | private + loopback addresses (regex) | Callers whose `X-Forwarded-*` headers are kept. Since Gateway 4.3 the headers are stripped from any other caller before the request goes downstream; auth-service reads `X-Forwarded-For` as the client IP of each login and refresh, so nginx must match |
+| `GATEWAY_CORS_ALLOWED_ORIGINS` | `http://localhost:[*],http://127.0.0.1:[*]` | Other origins allowed to read credentialed responses; `AuthFilter` uses the same list for its Origin check on cookie requests |
+
 ---
 
 ## Dependencies

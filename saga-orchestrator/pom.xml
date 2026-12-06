@@ -36,8 +36,13 @@
       <groupId>org.flywaydb</groupId>
       <artifactId>flyway-core</artifactId>
     </dependency>
-    <!-- flyway-database-postgresql is a Flyway 10+ artifact; Spring Boot 3.2.x
-         ships Flyway 9.x where postgres support is built into flyway-core. -->
+    <!-- Spring Boot 3.5 ships Flyway 11. Since Flyway 10, Postgres support is a
+         separate module; without it Flyway fails at startup with "Unsupported
+         Database: PostgreSQL". -->
+    <dependency>
+      <groupId>org.flywaydb</groupId>
+      <artifactId>flyway-database-postgresql</artifactId>
+    </dependency>
     <dependency>
       <groupId>org.springframework.kafka</groupId>
       <artifactId>spring-kafka</artifactId>

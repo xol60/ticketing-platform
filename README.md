@@ -1,6 +1,6 @@
 # Overture — Event Ticketing Platform
 
-Microservice ticketing system — Java 21 + Spring Boot 3.2 + Kafka + Redis + Postgres,
+Microservice ticketing system — Java 21 + Spring Boot 3.5 + Spring Cloud 2025.0 + Kafka + Redis + Postgres,
 with a **conversational recommendation agent running entirely on local models**.
 
 Two things here are worth more attention than the service count:
@@ -24,6 +24,23 @@ what the measurements actually say.
 | Maven          | 3.9+    |
 | Docker         | 24+     |
 | Docker Compose | 2.24+   |
+
+### Stack versions
+
+Set in the root [`pom.xml`](pom.xml); every module inherits them.
+
+| Component | Version | Notes |
+| --- | --- | --- |
+| Spring Boot | 3.5.16 | Parent of the root pom. Manages Spring Framework 6.2, Spring Kafka 3.3, Hibernate 6.6, Flyway 11, Micrometer 1.15, Testcontainers 1.21 |
+| Spring Cloud | 2025.0.3 | Gateway 4.3. The starter is `spring-cloud-starter-gateway-server-webflux`; its settings live under `spring.cloud.gateway.server.webflux.*` |
+| Flyway | 11.7 | Postgres support is a separate module: each service with migrations declares `flyway-database-postgresql` next to `flyway-core` |
+| Resilience4j | 2.2.0 | `resilience4j-spring-boot3` |
+| jjwt | 0.12.5 | |
+| MapStruct | 1.5.5 | |
+| Postgres | 16 | `pgvector/pgvector:pg16` image |
+| Kafka | Confluent 7.6 (Kafka 3.6) | Clients are Kafka 3.9 (from Spring Boot) |
+| Redis | 7.2 | |
+| Elasticsearch | 8.13.4 server | The Java client is 8.18 (from Spring Boot) |
 
 ## System architecture
 

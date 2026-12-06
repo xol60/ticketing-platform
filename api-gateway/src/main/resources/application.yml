@@ -13,25 +13,36 @@ spring:
           min-idle: 2
 
   cloud:
+    # Gateway 4.3 (Spring Cloud 2025.0) moved its settings from
+    # spring.cloud.gateway.* to spring.cloud.gateway.server.webflux.*.
     gateway:
-      httpclient:
-        connect-timeout: 5000
-        response-timeout: 30s
-      default-filters:
-        - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
-      # Which OTHER origins may call the API from a browser and read the answer.
-      # The UI never needs this: nginx serves it on the same origin as /api, and
-      # a same-origin request skips CORS entirely. "*" here, with credentials on,
-      # would let any website make the browser send the refresh-token cookie and
-      # read the response. ":[*]" means any port, or none.
-      # Comma-separated in GATEWAY_CORS_ALLOWED_ORIGINS.
-      globalcors:
-        corsConfigurations:
-          "[/**]":
-            allowedOriginPatterns: "${GATEWAY_CORS_ALLOWED_ORIGINS:http://localhost:[*],http://127.0.0.1:[*]}"
-            allowedMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
-            allowedHeaders: "*"
-            allowCredentials: true
+      server:
+        webflux:
+          httpclient:
+            connect-timeout: 5000
+            response-timeout: 30s
+          # Which callers may set X-Forwarded-For / -Proto / -Host. From Gateway
+          # 4.3 these headers are stripped before the request goes downstream
+          # unless the caller's address matches this regex. auth-service reads
+          # X-Forwarded-For as the client IP of each login and refresh, so nginx
+          # must be trusted. Default: private and loopback addresses (nginx in
+          # the Docker network). Override with GATEWAY_TRUSTED_PROXIES.
+          trusted-proxies: '${GATEWAY_TRUSTED_PROXIES:10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|192\.168\..*|127\..*|0:0:0:0:0:0:0:1}'
+          default-filters:
+            - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
+          # Which OTHER origins may call the API from a browser and read the answer.
+          # The UI never needs this: nginx serves it on the same origin as /api, and
+          # a same-origin request skips CORS entirely. "*" here, with credentials on,
+          # would let any website make the browser send the refresh-token cookie and
+          # read the response. ":[*]" means any port, or none.
+          # Comma-separated in GATEWAY_CORS_ALLOWED_ORIGINS.
+          globalcors:
+            corsConfigurations:
+              "[/**]":
+                allowedOriginPatterns: "${GATEWAY_CORS_ALLOWED_ORIGINS:http://localhost:[*],http://127.0.0.1:[*]}"
+                allowedMethods: ["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"]
+                allowedHeaders: "*"
+                allowCredentials: true
 
 server:
   port: 8090

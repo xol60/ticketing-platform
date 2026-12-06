@@ -23,7 +23,9 @@
     <!-- Reactive gateway -->
     <dependency>
       <groupId>org.springframework.cloud</groupId>
-      <artifactId>spring-cloud-starter-gateway</artifactId>
+      <!-- Spring Cloud 2025.0 (Gateway 4.3) renamed the reactive gateway starter;
+           the old spring-cloud-starter-gateway still works but is deprecated. -->
+      <artifactId>spring-cloud-starter-gateway-server-webflux</artifactId>
     </dependency>
 
     <!-- Reactive Redis for rate limiter + token cache -->

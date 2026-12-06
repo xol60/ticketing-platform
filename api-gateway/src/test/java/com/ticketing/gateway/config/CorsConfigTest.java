@@ -1,12 +1,14 @@
 package com.ticketing.gateway.config;
 
 import org.junit.jupiter.api.Test;
+import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.env.YamlPropertySourceLoader;
 import org.springframework.core.env.MutablePropertySources;
 import org.springframework.core.env.PropertySource;
 import org.springframework.core.env.StandardEnvironment;
+import org.springframework.cloud.gateway.config.GlobalCorsProperties;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.web.cors.CorsConfiguration;
 
@@ -29,8 +31,12 @@ class CorsConfigTest {
                 .load("application", new ClassPathResource("application.yml"));
         yaml.forEach(sources::addLast);
 
+        // The prefix the gateway itself binds (Gateway 4.3 moved it under
+        // spring.cloud.gateway.server.webflux), so the yml cannot drift from it.
+        ConfigurationProperties binding = GlobalCorsProperties.class.getAnnotation(ConfigurationProperties.class);
+        String prefix = binding.prefix().isEmpty() ? binding.value() : binding.prefix();
         return Binder.get(env)
-                .bind("spring.cloud.gateway.globalcors.cors-configurations",
+                .bind(prefix + ".cors-configurations",
                         Bindable.mapOf(String.class, CorsConfiguration.class))
                 .get()
                 .get("/**");
