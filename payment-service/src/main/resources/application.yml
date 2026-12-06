@@ -36,6 +36,12 @@ db:
   username: ${DB_USER:ticketing}
   password: ${DB_PASSWORD:ticketing_secret}
 
+payment:
+  watchdog:
+    # Payments charged at the same time (PaymentRetryWatchdog). A worker holds a
+    # DB connection only between gateway calls; the master pool has 10.
+    workers: ${PAYMENT_WATCHDOG_WORKERS:8}
+
 server:
   port: 8087
 

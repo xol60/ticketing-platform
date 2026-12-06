@@ -64,6 +64,18 @@ public class TicketService {
      */
     private static final Duration RESERVATION_TIMEOUT = Duration.ofSeconds(120);
 
+    /**
+     * How long the watchdog waits past {@code reservedUntil} before releasing.
+     *
+     * <p>{@code reservedUntil} travels to payment-service as the charge deadline:
+     * no charge attempt starts after it. One that started just before it can still
+     * be waiting on the payment gateway, so the ticket stays held a while longer;
+     * otherwise that buyer would be charged for a ticket already let go, then
+     * refunded. Must exceed the longest gateway call plus the trip back through
+     * Kafka and the saga.
+     */
+    static final Duration CHARGE_GRACE = Duration.ofSeconds(60);
+
     private final TicketRepository      ticketRepository;
     private final TicketMapper          ticketMapper;
     private final TicketEventPublisher  eventPublisher;
@@ -353,12 +365,10 @@ public class TicketService {
     /**
      * Called by {@link com.ticketing.ticket.watchdog.TicketReleaseWatchdog} every 60 s.
      *
-     * <p>Releases every RESERVED ticket whose explicit {@code reservedUntil} deadline
-     * has already passed. Because the deadline is set to
-     * {@code now + RESERVATION_TIMEOUT (120 s)} at reservation time, this watchdog
-     * can never fire while a saga is still legitimately running — only truly orphaned
-     * tickets (saga crashed at every level, including the saga-orchestrator's own
-     * watchdog) are released here.
+     * <p>Releases every RESERVED ticket whose {@code reservedUntil} passed more than
+     * {@link #CHARGE_GRACE} ago. By then payment-service has stopped starting
+     * charges for it (the deadline) and any charge started before the deadline has
+     * had time to come back, so no buyer is charged for a ticket released here.
      *
      * <p>Contrast with the previous age-based approach ({@code reservedAt < now - threshold}):
      * that could release a ticket while payment was still in flight if the payment
@@ -367,7 +377,7 @@ public class TicketService {
     @Transactional
     public int releaseStuckReservations(java.time.Instant now) {
         List<Ticket> stuck = ticketRepository.findByStatusAndReservedUntilBefore(
-                TicketStatus.RESERVED, now);
+                TicketStatus.RESERVED, now.minus(CHARGE_GRACE));
 
         if (stuck.isEmpty()) return 0;
 
@@ -376,23 +386,24 @@ public class TicketService {
 
         for (Ticket ticket : stuck) {
             String orderId = ticket.getLockedByOrderId();
-            log.warn("Watchdog releasing: ticketId={} orderId={} reservedUntil={}",
-                    ticket.getId(), orderId, ticket.getReservedUntil());
+            String sagaId  = ticket.getLockedBySagaId();   // read before release() clears it
+            log.warn("Watchdog releasing: ticketId={} orderId={} sagaId={} reservedUntil={}",
+                    ticket.getId(), orderId, sagaId, ticket.getReservedUntil());
 
             ticket.release();
             ticketRepository.save(ticket);
             l2Cache.evict(ticket.getId(), ticket.getEventId());
 
-            // Publish TicketReleasedEvent so the saga-orchestrator can react:
-            // mark order as FAILED and trigger any compensation (e.g. refund if
-            // payment somehow already completed before the saga timed out).
-            //
-            // IMPORTANT: pass orderId as sagaId — in this system sagaId == orderId.
-            // Without this, onTicketReleased() in the saga orchestrator does
-            // loadOrWarn(null) → returns null immediately and the payment cancel
-            // command is never sent, leaving the customer charged with no ticket.
+            // Tell the saga, so it cancels the payment and fails the order. The
+            // saga looks its state up by sagaId, which is NOT the orderId: order-service
+            // draws two separate UUIDs. Addressed to the orderId, the saga found no
+            // state, ignored the event and later charged for this released ticket.
+            if (sagaId == null) {
+                log.warn("Watchdog: ticket {} has no saga id (reserved before V8), the saga will not hear of this release",
+                        ticket.getId());
+            }
             eventPublisher.publishReleased(new com.ticketing.common.events.TicketReleasedEvent(
-                    null, orderId,          // sagaId = orderId (they are equivalent)
+                    null, sagaId,
                     ticket.getId(), orderId,
                     ticket.getEventId(), "WATCHDOG_STUCK_RESERVATION"));
         }
@@ -465,7 +476,8 @@ public class TicketService {
                 eventPublisher.publishReserved(new TicketReservedEvent(
                         cmd.getTraceId(), cmd.getSagaId(),
                         cmd.getTicketId(), cmd.getOrderId(),
-                        cmd.getUserId(), current.getEventId(), current.getLockedPrice()));
+                        cmd.getUserId(), current.getEventId(), current.getLockedPrice(),
+                        current.getReservedUntil()));
                 return;
             }
 
@@ -517,7 +529,8 @@ public class TicketService {
                 }
 
                 java.time.Instant deadline = java.time.Instant.now().plus(RESERVATION_TIMEOUT);
-                ticket.reserve(cmd.getOrderId(), cmd.getUserId(), ticket.getFacePrice(), deadline);
+                ticket.reserve(cmd.getOrderId(), cmd.getSagaId(), cmd.getUserId(),
+                        ticket.getFacePrice(), deadline);
                 ticketRepository.saveAndFlush(ticket);    // ← @Version check fires here
                 return ReserveOutcome.success(ticket.getEventId(), ticket.getLockedPrice(), deadline);
               });
@@ -537,7 +550,8 @@ public class TicketService {
                 eventPublisher.publishReserved(new TicketReservedEvent(
                         cmd.getTraceId(), cmd.getSagaId(),
                         cmd.getTicketId(), cmd.getOrderId(),
-                        cmd.getUserId(), outcome.eventId, outcome.lockedPrice));
+                        cmd.getUserId(), outcome.eventId, outcome.lockedPrice,
+                        outcome.deadline));
                 if (outcome.idempotentRetry) {
                     log.info("Republished TicketReservedEvent for idempotent retry sagaId={} order={}",
                             cmd.getSagaId(), cmd.getOrderId());

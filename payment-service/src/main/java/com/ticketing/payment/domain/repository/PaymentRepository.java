@@ -10,7 +10,6 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -22,21 +21,27 @@ public interface PaymentRepository extends JpaRepository<Payment, UUID> {
     Page<Payment> findByStatus(PaymentStatus status, Pageable pageable);
 
     /**
-     * Returns PENDING payments whose {@code nextRetryAt} is at or before {@code now}.
+     * Locks and returns the oldest due payment (PENDING: a charge to attempt;
+     * CANCELLATION_REQUESTED: a cancel to finish) that no other transaction has
+     * locked. Must run inside a transaction: the row stays locked until it commits.
      *
-     * <p>Used by {@link com.ticketing.payment.watchdog.PaymentRetryWatchdog} every 2 s.
-     * Hits {@code idx_payments_retry_due} (partial index on PENDING rows) — typically
-     * returns 0 rows under normal load; the scan is essentially free.
+     * <p>{@code FOR UPDATE} locks the row it returns. {@code SKIP LOCKED} makes a
+     * second worker running this at the same moment, in this pod or another, pass
+     * over that locked row and take the next one, instead of waiting for it.
+     * So N workers take N different payments, and none waits on another.
      *
-     * <p>Limits to 50 rows per tick to bound watchdog processing time and avoid
-     * overwhelming the gateway under burst load.
+     * <p>"Due" means {@code next_retry_at <= now}. The caller pushes
+     * {@code next_retry_at} forward (the claim lease) before committing, so once
+     * the lock is gone the row is no longer due while its gateway call runs.
+     * Hits {@code idx_payments_retry_due} (partial index on these two statuses, V4).
      */
-    @Query("""
-            SELECT p FROM Payment p
-            WHERE p.status = 'PENDING'
-              AND p.nextRetryAt <= :now
-            ORDER BY p.nextRetryAt ASC
-            """)
-    List<Payment> findDueForRetry(@Param("now") Instant now,
-                                  org.springframework.data.domain.Pageable pageable);
+    @Query(value = """
+            SELECT * FROM payments
+            WHERE status IN ('PENDING', 'CANCELLATION_REQUESTED')
+              AND next_retry_at <= :now
+            ORDER BY next_retry_at
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    Optional<Payment> lockNextDue(@Param("now") Instant now);
 }

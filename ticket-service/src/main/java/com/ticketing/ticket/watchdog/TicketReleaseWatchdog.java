@@ -23,20 +23,19 @@ import java.time.Instant;
  * ticket while the payment was still legitimately in flight. The saga would then
  * cancel the order and trigger a refund — even though the payment succeeded.
  *
- * <p>With an explicit {@code reservedUntil} deadline (set by the service to
- * {@code now + RESERVATION_TIMEOUT = 120 s} at reservation time), the watchdog
- * can never fire while the saga has budget left. The deadline is the single
- * source of truth; there is no separate threshold constant here.
- *
- * <h3>Safety guarantee</h3>
+ * <p>A deadline alone did not stop that either: a payment can wait longer than
+ * 120 s (queued behind others, retried with backoff, or a slow gateway). The
+ * deadline is now shared with payment-service:
  * <pre>
- *   Saga max valid runtime  ≈ 42 s  (30 s price-confirm + 7 s payment + 5 s Kafka)
- *   reservedUntil deadline  = 120 s (3× margin)
- *   Watchdog fires every    = 60 s
- *   Earliest a stuck ticket is released = reservedUntil + 0..60 s = 120..180 s
+ *   reserve                      reservedUntil = now + 120 s
+ *   payment-service              starts no charge after reservedUntil
+ *                                → fails the payment without charging (TICKET_HOLD_EXPIRED)
+ *   this watchdog                releases only after reservedUntil + CHARGE_GRACE (60 s),
+ *                                so a charge started just before the deadline can finish
+ *   earliest release             reservedUntil + 60 s + 0..60 s (tick) = 180..240 s
  * </pre>
- * Sagas that complete normally are always confirmed well before 120 s, so the
- * watchdog never touches them.
+ * The release event names the holding saga ({@code lockedBySagaId}), so the
+ * saga hears of it and cancels the payment.
  */
 @Slf4j
 @Component
@@ -47,8 +46,8 @@ public class TicketReleaseWatchdog {
 
     @Scheduled(fixedDelay = 60_000)
     public void releaseStuckReservations() {
-        // Pass Instant.now() — the service queries tickets where reservedUntil < now,
-        // i.e. tickets whose saga-controlled deadline has expired.
+        // Pass Instant.now() — the service releases tickets whose reservedUntil
+        // passed more than TicketService.CHARGE_GRACE ago.
         int released = ticketService.releaseStuckReservations(Instant.now());
         if (released > 0) {
             log.warn("TicketReleaseWatchdog: released {} stuck reservation(s)", released);

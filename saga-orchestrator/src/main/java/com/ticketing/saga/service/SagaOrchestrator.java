@@ -83,6 +83,7 @@ public class SagaOrchestrator {
         log.info("Saga step: sagaId={} ticketReserved -> sending price lock", sagaId);
         state.setLockedPrice(event.getLockedPrice());   // facePrice from ticket
         state.setEventId(event.getEventId());           // resolved from ticket
+        state.setTicketReservedUntil(event.getReservedUntil()); // payment's charge deadline
         state.setStatus(SagaStatus.TICKET_RESERVED);
         state.setCurrentStep("LOCK_PRICE");
         state.setLastUpdatedAt(Instant.now());
@@ -122,10 +123,13 @@ public class SagaOrchestrator {
         stateStore.save(state);
         log.info("Saga state transition: sagaId={} -> PRICING_LOCKED", sagaId);
 
+        // The charge deadline is the end of the ticket's hold: payment-service starts
+        // no charge after it, so the buyer is never charged for a released ticket.
         publisher.sendPaymentChargeCommand(
                 event.getTraceId(), sagaId,
                 state.getOrderId(), state.getUserId(),
-                state.getTicketId(), event.getLockedPrice());
+                state.getTicketId(), event.getLockedPrice(),
+                state.getTicketReservedUntil());
     }
 
     // -------------------------------------------------------------------------
@@ -316,6 +320,18 @@ public class SagaOrchestrator {
         String sagaId = event.getSagaId();
         SagaState state = loadOrWarn(sagaId);
         if (state == null) return;
+
+        // A saga that already ended stays ended. Now that payment-service fails a
+        // payment whose charge deadline passed, this can arrive after the saga was
+        // failed by the ticket watchdog's release; compensating twice would only
+        // resend the release and OrderFailed and overwrite the first reason.
+        if (state.getStatus() == SagaStatus.COMPLETED
+                || state.getStatus() == SagaStatus.FAILED
+                || state.getStatus() == SagaStatus.CANCELLED) {
+            log.info("Ignoring payment.failed for sagaId={} in terminal status={} reason={}",
+                    sagaId, state.getStatus(), event.getFailureReason());
+            return;
+        }
 
         log.warn("Saga compensation triggered by payment failure: sagaId={} reason={}",
                 sagaId, event.getFailureReason());

@@ -29,6 +29,8 @@ public enum ErrorCode {
 
     // ── Payment domain ────────────────────────────────────────────────────────
     PAYMENT_NOT_FOUND(404),
+    /** The ticket's hold ended before a charge could start: no charge was made. */
+    TICKET_HOLD_EXPIRED(409),
 
     // ── Auth domain ───────────────────────────────────────────────────────────
     AUTH_INVALID_CREDENTIALS(401),

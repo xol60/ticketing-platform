@@ -209,7 +209,7 @@ class TicketReserveRaceTest {
                     Ticket ticket = ticketRepository.findById(before.getId()).orElseThrow();
                     lateWriterHasRead.countDown();
                     await(firstWriterCommitted);       // the row changes under us here
-                    ticket.reserve("order-late", "user-late", ticket.getFacePrice(), Instant.now().plusSeconds(120));
+                    ticket.reserve("order-late", "saga-late", "user-late", ticket.getFacePrice(), Instant.now().plusSeconds(120));
                     ticketRepository.saveAndFlush(ticket);
                 });
                 return null;
@@ -221,7 +221,7 @@ class TicketReserveRaceTest {
         lateWriterHasRead.await();
         tx.executeWithoutResult(status -> {
             Ticket ticket = ticketRepository.findById(before.getId()).orElseThrow();
-            ticket.reserve("order-first", "user-first", ticket.getFacePrice(), Instant.now().plusSeconds(120));
+            ticket.reserve("order-first", "saga-first", "user-first", ticket.getFacePrice(), Instant.now().plusSeconds(120));
             ticketRepository.saveAndFlush(ticket);
         });
         firstWriterCommitted.countDown();

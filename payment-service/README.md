@@ -30,15 +30,16 @@ PaymentCommandConsumer  (Kafka: payment.cmd)
 
   └─ PaymentService.cancelPayment(cmd)         — Cancel command
         ├─ load payment; if SUCCESS → refund via gateway → publish payment.refunded
-        └─ if still PENDING → mark CANCELLATION_REQUESTED → watchdog won't pick it up
+        └─ if still PENDING → mark CANCELLATION_REQUESTED → the watchdog ends it FAILED, uncharged
 
 PaymentRetryWatchdog  (Spring @Scheduled, fixedDelay = 2s)
-  └─ findDueForRetry(now, PageRequest.of(0, 50))
-     uses partial index idx_payments_retry_due — O(due) instead of O(all-pending)
-  └─ for each due payment:
-        ├─ TX 1: claim-lease (set nextRetryAt = now + 30s) — survives pod crash
-        ├─ gateway.charge() / gateway.refund()  — off Kafka thread
-        └─ TX 2: SUCCESS → publish payment.succeeded
+  └─ N workers (payment.watchdog.workers, default 8), each looping until nothing is due:
+        PaymentService.processNextDue()
+        ├─ TX 1: lockNextDue(now) — SELECT … FOR UPDATE SKIP LOCKED LIMIT 1
+        │        (partial index idx_payments_retry_due; other workers skip this row)
+        │        then claim-lease (set nextRetryAt = now + 30s) — survives pod crash
+        ├─ gateway.charge()  — off Kafka thread, no DB connection held
+        └─ TX 2: SUCCESS → (after commit) publish payment.succeeded
                  FAILURE with attempts < MAX → schedule next backoff (5s, 15s)
                  FAILURE with attempts ≥ MAX → mark FAILED + payment.dlq + admin alert
 ```

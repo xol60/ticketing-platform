@@ -35,7 +35,7 @@ public class Payment {
     private BigDecimal amount;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 20)
+    @Column(nullable = false, length = 32)   // CANCELLATION_REQUESTED is 22 characters (V4)
     private PaymentStatus status;
 
     @Column(name = "payment_reference")
@@ -72,6 +72,13 @@ public class Payment {
      */
     @Column(name = "next_retry_at")
     private Instant nextRetryAt;
+
+    /**
+     * End of the ticket's hold, from the saga. No charge attempt starts after it:
+     * the watchdog fails the payment instead (TICKET_HOLD_EXPIRED). Null = no deadline.
+     */
+    @Column(name = "charge_deadline")
+    private Instant chargeDeadline;
 
     @Version
     private Long version;

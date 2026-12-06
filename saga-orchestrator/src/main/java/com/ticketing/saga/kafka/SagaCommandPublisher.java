@@ -80,9 +80,12 @@ public class SagaCommandPublisher {
 
     public void sendPaymentChargeCommand(String traceId, String sagaId,
                                           String orderId, String userId,
-                                          String ticketId, BigDecimal amount) {
-        PaymentChargeCommand cmd = new PaymentChargeCommand(traceId, sagaId, orderId, userId, ticketId, amount);
-        log.info("Publishing PaymentChargeCommand: sagaId={} orderId={} amount={}", sagaId, orderId, amount);
+                                          String ticketId, BigDecimal amount,
+                                          Instant chargeDeadline) {
+        PaymentChargeCommand cmd = new PaymentChargeCommand(
+                traceId, sagaId, orderId, userId, ticketId, amount, chargeDeadline);
+        log.info("Publishing PaymentChargeCommand: sagaId={} orderId={} amount={} chargeDeadline={}",
+                sagaId, orderId, amount, chargeDeadline);
         // PAYMENT_CMD keyed by orderId → charge and cancel for same order are ordered.
         send(Topics.PAYMENT_CMD, orderId, cmd, "PaymentChargeCommand sagaId=" + sagaId);
     }

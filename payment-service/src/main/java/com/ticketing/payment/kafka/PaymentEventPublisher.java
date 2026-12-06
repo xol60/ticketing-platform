@@ -83,7 +83,7 @@ public class PaymentEventPublisher {
     }
 
     // ── Watchdog direct-field variants ────────────────────────────────────────
-    // Used by PaymentService.attemptRetry() / markFailed() where the original
+    // Used by PaymentService.processNextDue() / publishFailed() where the original
     // PaymentChargeCommand is no longer on the call stack.
 
     public void publishPaymentSucceededDirect(String traceId, String sagaId,

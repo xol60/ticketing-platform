@@ -91,6 +91,19 @@ class SagaOrchestratorTest {
         }
 
         @Test
+        @DisplayName("remembers when the ticket's hold ends")
+        void remembers_when_the_hold_ends() {
+            SagaState state = buildState(SagaStatus.STARTED);
+            when(stateStore.load(SAGA_ID)).thenReturn(state);
+            Instant holdEnds = Instant.now().plusSeconds(120);
+
+            orchestrator.onTicketReserved(new TicketReservedEvent(TRACE_ID, SAGA_ID, TICKET_ID, ORDER_ID,
+                    USER_ID, EVENT_ID, new BigDecimal("99.00"), holdEnds));
+
+            assertThat(state.getTicketReservedUntil()).isEqualTo(holdEnds);
+        }
+
+        @Test
         @DisplayName("ignores event when saga is not in STARTED status")
         void ignores_wrong_status() {
             SagaState state = buildState(SagaStatus.PRICING_LOCKED); // wrong
@@ -115,6 +128,8 @@ class SagaOrchestratorTest {
         @DisplayName("advances to PRICING_LOCKED and sends PaymentChargeCommand")
         void pricing_locked_advances_and_charges() {
             SagaState state = buildState(SagaStatus.TICKET_RESERVED);
+            Instant holdEnds = Instant.now().plusSeconds(100);
+            state.setTicketReservedUntil(holdEnds);
             when(stateStore.load(SAGA_ID)).thenReturn(state);
 
             var event = new PricingLockedEvent(TRACE_ID, SAGA_ID, TICKET_ID, ORDER_ID, new BigDecimal("99.00"));
@@ -124,7 +139,8 @@ class SagaOrchestratorTest {
             assertThat(state.getLockedPrice()).isEqualByComparingTo("99.00");
             verify(publisher).sendPaymentChargeCommand(
                     eq(TRACE_ID), eq(SAGA_ID), eq(ORDER_ID), eq(USER_ID),
-                    eq(TICKET_ID), eq(new BigDecimal("99.00")));
+                    eq(TICKET_ID), eq(new BigDecimal("99.00")),
+                    eq(holdEnds));   // the hold's end is the charge deadline
         }
 
         @Test
@@ -319,6 +335,24 @@ class SagaOrchestratorTest {
             assertThat(state.getStatus()).isEqualTo(SagaStatus.FAILED);
             verify(publisher).publishOrderFailed(any(), any(), eq(ORDER_ID), any(), any(), eq("Insufficient funds"));
         }
+
+        @Test
+        @DisplayName("ignores a late failure once the saga has ended")
+        void payment_failed_after_saga_ended_is_ignored() {
+            // The ticket watchdog's release already failed this saga; then payment-service
+            // reports that the charge deadline passed.
+            SagaState state = buildState(SagaStatus.FAILED);
+            state.setFailureReason("Ticket released: WATCHDOG_STUCK_RESERVATION");
+            when(stateStore.load(SAGA_ID)).thenReturn(state);
+
+            orchestrator.onPaymentFailed(new PaymentFailedEvent(
+                    TRACE_ID, SAGA_ID, ORDER_ID, USER_ID, "TICKET_HOLD_EXPIRED", 0));
+
+            assertThat(state.getStatus()).isEqualTo(SagaStatus.FAILED);
+            assertThat(state.getFailureReason()).isEqualTo("Ticket released: WATCHDOG_STUCK_RESERVATION");
+            verify(stateStore, never()).save(any());
+            verifyNoInteractions(publisher);
+        }
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -397,7 +431,7 @@ class SagaOrchestratorTest {
             var event = new PricingLockedEvent(TRACE_ID, SAGA_ID, TICKET_ID, ORDER_ID, new BigDecimal("99.00"));
             orchestrator.onPricingLocked(event);
 
-            verify(publisher, never()).sendPaymentChargeCommand(any(), any(), any(), any(), any(), any());
+            verify(publisher, never()).sendPaymentChargeCommand(any(), any(), any(), any(), any(), any(), any());
         }
     }
 

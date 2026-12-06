@@ -23,6 +23,8 @@ public class SagaState {
     private BigDecimal pendingPrice;
     /** Final locked price after saga completes pricing step. */
     private BigDecimal lockedPrice;
+    /** End of the ticket's hold, from TicketReservedEvent; sent to payment as the charge deadline. */
+    private Instant    ticketReservedUntil;
     private String     paymentReference;
     private SagaStatus status;
     private String     currentStep;
@@ -41,6 +43,7 @@ public class SagaState {
     public Instant getOrderCreatedAt()       { return orderCreatedAt; }
     public BigDecimal getPendingPrice()      { return pendingPrice; }
     public BigDecimal getLockedPrice()       { return lockedPrice; }
+    public Instant    getTicketReservedUntil() { return ticketReservedUntil; }
     public String getPaymentReference()      { return paymentReference; }
     public SagaStatus getStatus()            { return status; }
     public String getCurrentStep()           { return currentStep; }
@@ -57,6 +60,7 @@ public class SagaState {
     public void setOrderCreatedAt(Instant v)     { this.orderCreatedAt = v; }
     public void setPendingPrice(BigDecimal v)     { this.pendingPrice = v; }
     public void setLockedPrice(BigDecimal v)      { this.lockedPrice = v; }
+    public void setTicketReservedUntil(Instant v) { this.ticketReservedUntil = v; }
     public void setPaymentReference(String v)     { this.paymentReference = v; }
     public void setStatus(SagaStatus v)           { this.status = v; }
     public void setCurrentStep(String v)          { this.currentStep = v; }

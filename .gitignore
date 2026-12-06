@@ -62,3 +62,6 @@ docker/redis/data/
 # ── Frontend ──────────────────────────────────────────────────────────────────
 node_modules/
 dist/
+
+# Load test: generated ticket lists (tests/load/export-tickets.sh)
+tests/load/data/

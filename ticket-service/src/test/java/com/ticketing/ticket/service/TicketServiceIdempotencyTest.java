@@ -125,7 +125,7 @@ class TicketServiceIdempotencyTest {
 
     private Ticket reservedByOrder(String orderId) {
         Ticket t = availableTicket();
-        t.reserve(orderId, USER_ID, FACE_PRICE, Instant.now().plus(Duration.ofMinutes(2)));
+        t.reserve(orderId, "saga-" + orderId, USER_ID, FACE_PRICE, Instant.now().plus(Duration.ofMinutes(2)));
         return t;
     }
 

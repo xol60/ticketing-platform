@@ -60,6 +60,10 @@ public class Ticket {
     @Column(name = "locked_by_user_id", length = 36)
     private String lockedByUserId;
 
+    /** The saga holding the ticket; the watchdog's release event is addressed to it. */
+    @Column(name = "locked_by_saga_id", length = 36)
+    private String lockedBySagaId;
+
     @Column(name = "reserved_at")
     private Instant reservedAt;
 
@@ -67,9 +71,9 @@ public class Ticket {
      * Explicit deadline set at reservation time.
      * The stuck-reservation watchdog releases this ticket only after this instant
      * has passed — never while the saga still has budget to complete its payment.
-     * The service layer sets this to {@code now + RESERVATION_TIMEOUT (120 s)} so
-     * that the worst-case saga (30 s price-confirm + 30 s payment + Kafka overhead)
-     * always finishes well within the window.
+     * The service layer sets this to {@code now + RESERVATION_TIMEOUT (120 s)}. It is
+     * also the saga's charge deadline: payment-service starts no charge after it,
+     * and the watchdog waits a further {@code CHARGE_GRACE} before releasing.
      */
     @Column(name = "reserved_until")
     private Instant reservedUntil;
@@ -107,9 +111,11 @@ public class Ticket {
      * @param reservedUntil deadline after which the watchdog may release this ticket;
      *                      set by the caller to {@code now + saga-total-timeout}.
      */
-    public void reserve(String orderId, String userId, BigDecimal price, Instant reservedUntil) {
+    public void reserve(String orderId, String sagaId, String userId,
+                        BigDecimal price, Instant reservedUntil) {
         this.status          = TicketStatus.RESERVED;
         this.lockedByOrderId = orderId;
+        this.lockedBySagaId  = sagaId;
         this.lockedByUserId  = userId;
         this.lockedPrice     = price;
         this.reservedAt      = Instant.now();
@@ -124,6 +130,7 @@ public class Ticket {
     public void release() {
         this.status          = TicketStatus.AVAILABLE;
         this.lockedByOrderId = null;
+        this.lockedBySagaId  = null;
         this.lockedByUserId  = null;
         this.lockedPrice     = null;
         this.reservedAt      = null;
