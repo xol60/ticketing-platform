@@ -41,6 +41,8 @@ payment:
     # Payments charged at the same time (PaymentRetryWatchdog). A worker holds a
     # DB connection only between gateway calls; the master pool has 10.
     workers: ${PAYMENT_WATCHDOG_WORKERS:8}
+    # How long an idle worker waits before looking for due payments again.
+    idle-poll-ms: ${PAYMENT_WATCHDOG_IDLE_POLL_MS:200}
 
 server:
   port: 8087

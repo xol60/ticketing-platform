@@ -32,8 +32,9 @@ PaymentCommandConsumer  (Kafka: payment.cmd)
         ├─ load payment; if SUCCESS → refund via gateway → publish payment.refunded
         └─ if still PENDING → mark CANCELLATION_REQUESTED → the watchdog ends it FAILED, uncharged
 
-PaymentRetryWatchdog  (Spring @Scheduled, fixedDelay = 2s)
-  └─ N workers (payment.watchdog.workers, default 8), each looping until nothing is due:
+PaymentRetryWatchdog  (SmartLifecycle: N worker threads for the life of the app)
+  └─ N workers (payment.watchdog.workers, default 8), each looping on its own;
+     nothing due → sleep payment.watchdog.idle-poll-ms (200) and look again:
         PaymentService.processNextDue()
         ├─ TX 1: lockNextDue(now) — SELECT … FOR UPDATE SKIP LOCKED LIMIT 1
         │        (partial index idx_payments_retry_due; other workers skip this row)

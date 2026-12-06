@@ -132,13 +132,22 @@ create_topic "event.search.indexed"       # keyed by eventId
 create_topic "event.hotness.changed"      # keyed by eventId
 
 # ---------------------------------------------------------------------------
-# Upgrade existing topics whose partition count was previously 1.
+# Upgrade existing topics created with fewer partitions ($PARTITIONS = 10 now).
 # ensure_partitions is a no-op when the topic already has >= the target count.
-# Only relevant when reusing a Kafka volume from an older deploy.
+# Only relevant when reusing a Kafka volume from an older deploy: topics made
+# when the default was 1 or 3 keep that count, since --if-not-exists skips them.
+# A load test (2026-12-06) found ticket.cmd at 3: only 3 of ticket-service's 10
+# consumer threads had a partition to read.
+#
+# Raise counts only while no order is in flight: records are keyed by orderId,
+# and more partitions send an order's next command to a different partition
+# than its earlier ones, so a Release could overtake its Reserve. Restart the
+# services afterwards so producers and consumers see the new partitions at once
+# instead of after their metadata refresh (up to 5 min).
 # ---------------------------------------------------------------------------
 echo "Ensuring partition counts on existing topics..."
 
-# Critical saga-flow topics — must match concurrency=3 in each service
+# Saga-flow topics — $PARTITIONS, like the topics created above
 for topic in \
     ticket.cmd ticket.reserved ticket.released ticket.confirmed \
     order.created order.confirmed order.failed order.cancelled \
@@ -148,7 +157,7 @@ for topic in \
     payment.cmd payment.succeeded payment.refunded payment.failed \
     reservation.promoted notification.send \
     event.status.changed event.search.indexed event.hotness.changed; do
-  ensure_partitions "$topic" 3
+  ensure_partitions "$topic"
 done
 
 # Single-partition topics — do NOT alter these:

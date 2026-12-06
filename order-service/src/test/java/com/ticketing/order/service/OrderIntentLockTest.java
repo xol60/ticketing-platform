@@ -103,9 +103,11 @@ class OrderIntentLockTest {
 
         guards = Executors.newFixedThreadPool(2 * BUYERS);    // stands in for guardCheckExecutor
         buyers = Executors.newFixedThreadPool(BUYERS);
+        OrderMapper mapper = mock(OrderMapper.class);
         service = new OrderService(
-                orders, mock(OrderMapper.class), publisher, redis, new ObjectMapper(),
-                eventStatus, queue, mock(OrderSseRegistry.class), guards, nobodyKnows);
+                orders, mapper, publisher, redis, new ObjectMapper(),
+                eventStatus, queue, mock(OrderSseRegistry.class), guards, nobodyKnows,
+                new OrderWriter(orders, mapper, publisher));
     }
 
     @AfterEach

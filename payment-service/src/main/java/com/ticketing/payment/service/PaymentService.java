@@ -38,7 +38,8 @@ import java.util.UUID;
  *       {@code nextRetryAt = now()} and returns immediately, freeing the
  *       Kafka consumer thread to poll the next message.</li>
  *   <li>{@link com.ticketing.payment.watchdog.PaymentRetryWatchdog} runs several
- *       workers; each calls {@link #processNextDue} until no payment is due.</li>
+ *       workers for the life of the app; each calls {@link #processNextDue} in a
+ *       loop and pauses briefly when nothing is due.</li>
  *   <li>{@link #processNextDue} takes one due row ({@code FOR UPDATE SKIP LOCKED},
  *       then {@code nextRetryAt = now + 30s} so no other worker or pod takes it),
  *       calls the gateway, then writes SUCCESS or schedules the next backoff /
@@ -134,7 +135,7 @@ public class PaymentService {
      * One step of one watchdog worker: takes the oldest due payment that nobody
      * else holds and moves it on, by charging it or by ending it without a charge.
      * {@link com.ticketing.payment.watchdog.PaymentRetryWatchdog} runs several
-     * workers, each calling this again and again until it returns {@code false}.
+     * workers, each calling this again and again, pausing when it returns {@code false}.
      *
      * <h4>Taking a payment: row lock + lease</h4>
      * Step 1 is one short transaction. {@link PaymentRepository#lockNextDue} locks
@@ -147,7 +148,7 @@ public class PaymentService {
      * The gateway call holds no DB connection, so slow gateway I/O never
      * exhausts the payment connection pool.
      *
-     * @return {@code false} when no payment is due: the worker can stop until the next tick
+     * @return {@code false} when no payment is due: the worker can pause before looking again
      */
     public boolean processNextDue() {
         Taken taken = txTemplate.execute(tx -> takeNextDue());

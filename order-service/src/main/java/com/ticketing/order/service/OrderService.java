@@ -25,7 +25,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
-import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
@@ -70,6 +69,7 @@ public class OrderService {
     private final OrderSseRegistry        sseRegistry;
     private final Executor                guardCheckExecutor;
     private final TicketStatusCache       ticketStatusCache;
+    private final OrderWriter             orderWriter;
 
     public OrderService(OrderRepository orderRepository,
                         OrderMapper orderMapper,
@@ -80,7 +80,8 @@ public class OrderService {
                         ReservationAccessClient reservationAccessClient,
                         OrderSseRegistry sseRegistry,
                         @Qualifier("guardCheckExecutor") Executor guardCheckExecutor,
-                        TicketStatusCache ticketStatusCache) {
+                        TicketStatusCache ticketStatusCache,
+                        OrderWriter orderWriter) {
         this.orderRepository         = orderRepository;
         this.orderMapper             = orderMapper;
         this.eventPublisher          = eventPublisher;
@@ -91,9 +92,18 @@ public class OrderService {
         this.sseRegistry             = sseRegistry;
         this.guardCheckExecutor      = guardCheckExecutor;
         this.ticketStatusCache       = ticketStatusCache;
+        this.orderWriter             = orderWriter;
     }
 
-    @Transactional
+    /**
+     * Places an order: fast-fail checks, two guard calls, then the insert.
+     *
+     * <p>No transaction here. The guard calls are HTTP calls to other services;
+     * a transaction opened around them held a DB connection for their whole
+     * wait, and at 100 orders/s the master pool ran out (load run 7). The
+     * transaction is {@link OrderWriter#createPending}: it starts after the
+     * guards have answered and lasts as long as the insert.
+     */
     public OrderResponse createOrder(String userId, String traceId, CreateOrderRequest request) {
         String ticketId = request.getTicketId();
 
@@ -150,7 +160,8 @@ public class OrderService {
                         + ". Please join the queue via POST /api/reservations and wait for your turn.");
             }
 
-            return createOrderInner(userId, traceId, request);
+            // Only now a transaction, and with it a DB connection.
+            return orderWriter.createPending(userId, traceId, request);
         } catch (RuntimeException e) {
             // Any failure — a guard said no, a DB error, a publisher failure —
             // gives the lock back, so the next buyer is not gated for 5 s by a
@@ -179,39 +190,6 @@ public class OrderService {
         } catch (RuntimeException e) {
             log.warn("Could not release intent lock {}; its TTL will: {}", intentKey, e.getMessage());
         }
-    }
-
-    /** Original Order creation body, extracted so the fast-fail wrapper above can stay readable. */
-    private OrderResponse createOrderInner(String userId, String traceId, CreateOrderRequest request) {
-        String orderId = UUID.randomUUID().toString();
-        String sagaId  = UUID.randomUUID().toString();
-
-        // Capture wall-clock time BEFORE save so it matches the price-history window the
-        // user was seeing. @CreationTimestamp is populated by Hibernate during flush (after
-        // the transaction commits), not synchronously inside save() — reading order.getCreatedAt()
-        // here would return null and break the point-in-time price validation in pricing-service.
-        Instant orderCreatedAt = Instant.now();
-
-        var order = Order.builder()
-                .id(orderId)
-                .userId(userId)
-                .ticketId(request.getTicketId())
-                .sagaId(sagaId)
-                .status(OrderStatus.PENDING)
-                .requestedPrice(request.getRequestedPrice())
-                .build();
-
-        orderRepository.save(order);
-        log.info("Created order orderId={} userId={} ticketId={} sagaId={} traceId={}",
-                orderId, userId, request.getTicketId(), sagaId, traceId);
-
-        // Pass orderCreatedAt (wall-clock stamped) and userPrice for point-in-time price validation
-        eventPublisher.publishOrderCreated(
-                traceId, sagaId, orderId, userId,
-                request.getTicketId(), request.getRequestedPrice(),
-                orderCreatedAt);
-
-        return orderMapper.toResponse(order);
     }
 
     // sync=true coalesces concurrent misses on the same orderId — a flash-sale

@@ -66,6 +66,25 @@ public class KafkaConfig {
                 new JsonDeserializer<>(DomainEvent.class, false));
     }
 
+    /**
+     * One container per {@code @KafkaListener}, three consumer threads each.
+     *
+     * <p>Ack mode MANUAL: {@code ack.acknowledge()} only marks the record as done;
+     * the container commits the offsets once, after the listener has handled every
+     * record of the poll. Under load a poll brings many records, so one commit
+     * covers all of them.
+     *
+     * <p>Before, MANUAL_IMMEDIATE made each {@code acknowledge()} a synchronous
+     * commit to the broker, one per record, on the listener thread. At 250 orders/s
+     * that was about 29% of the order.created thread's time (thread dumps, load run 9).
+     *
+     * <p>Trade-off: if the pod dies mid-poll (a crash; a normal stop or a
+     * rebalance commits first), the records of that poll handled before the crash
+     * are read again on restart; before, at most the one being handled. Most
+     * handlers ignore a repeat: startSaga skips a saga that exists, and the step
+     * handlers check the saga's status first. onPricingFailed has no such check,
+     * so a repeat sends the release and the cancel again, as it could before.
+     */
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, DomainEvent> kafkaListenerContainerFactory(
             ConsumerFactory<String, DomainEvent> consumerFactory) {
@@ -73,7 +92,7 @@ public class KafkaConfig {
                 new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory);
         factory.setConcurrency(3);
-        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL_IMMEDIATE);
+        factory.getContainerProperties().setAckMode(ContainerProperties.AckMode.MANUAL);
         return factory;
     }
 }
