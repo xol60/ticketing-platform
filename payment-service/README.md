@@ -3,8 +3,8 @@
 **Port:** 8087
 
 Handles payment charging and refunds as part of the saga flow. The Kafka consumer thread
-never blocks on the external gateway — a dedicated **`PaymentRetryWatchdog`** scheduler
-calls the gateway off-thread and retries with backoff. On unrecoverable failure, the event
+never blocks on the external gateway — the worker threads of **`PaymentRetryWatchdog`**
+call the gateway off the Kafka threads and retry with backoff. On unrecoverable failure, the event
 is routed to a Dead Letter Queue. All operations are idempotent.
 
 ---
@@ -13,7 +13,7 @@ is routed to a Dead Letter Queue. All operations are idempotent.
 
 - Receive `PaymentChargeCommand` and `PaymentCancelCommand` on the unified `payment.cmd` topic
 - Persist payment intent quickly (consumer thread returns in ~3 ms)
-- Charge / refund via the external gateway from a dedicated scheduler thread
+- Charge via the external gateway from the watchdog's worker threads (8 by default)
 - Publish `payment.succeeded` / `payment.failed` / `payment.refunded` back to the saga
 - Route unrecoverable failures (after retries exhausted) to `payment.dlq` + admin alert
 
@@ -38,9 +38,12 @@ PaymentRetryWatchdog  (SmartLifecycle: N worker threads for the life of the app)
         PaymentService.processNextDue()
         ├─ TX 1: lockNextDue(now) — SELECT … FOR UPDATE SKIP LOCKED LIMIT 1
         │        (partial index idx_payments_retry_due; other workers skip this row)
-        │        then claim-lease (set nextRetryAt = now + 30s) — survives pod crash
+        │        CANCELLATION_REQUESTED → FAILED, uncharged
+        │        past chargeDeadline    → FAILED (TICKET_HOLD_EXPIRED) + payment.failed
+        │        otherwise claim-lease (set nextRetryAt = now + 30s) — survives pod crash
         ├─ gateway.charge()  — off Kafka thread, no DB connection held
         └─ TX 2: SUCCESS → (after commit) publish payment.succeeded
+                 SUCCESS but cancelled meanwhile → REFUNDED, refund, payment.refunded
                  FAILURE with attempts < MAX → schedule next backoff (5s, 15s)
                  FAILURE with attempts ≥ MAX → mark FAILED + payment.dlq + admin alert
 ```
@@ -59,20 +62,22 @@ gateway call to the watchdog:
 
 ### Claim-lease pattern
 
-When the watchdog picks up a payment, it first sets `nextRetryAt = now + 30s` in its own
-transaction. This is a **lease** — if the pod crashes mid-charge, no other replica will
-pick up the same row until 30 seconds elapse. Combined with `@Version` optimistic locking,
-this prevents double-charging across multiple payment-service replicas.
+A worker takes a payment with `SELECT … FOR UPDATE SKIP LOCKED`, so two workers (in this
+pod or another) never take the same row at the same moment. Before that transaction
+commits, it sets `nextRetryAt = now + 30s`. This is a **lease**: the row is not due again
+while the gateway call runs, and if the pod crashes mid-charge, the row becomes due again
+after 30 seconds. The lease must be longer than the slowest gateway call.
+
+`@Version` covers the other race: a cancel and a worker saving the same row at once. The
+one that commits second fails the version check and runs again on the new state
+(`inTxRetryingOnConflict`), so a cancel is never lost.
 
 ### Idempotency
 
-Before charging, the service checks whether a payment record already exists for `orderId`:
-- `SUCCESS`  → re-publish `payment.succeeded` (safe replay, no new charge)
-- `FAILED`   → re-publish `payment.failed`
-- `PENDING`  → no-op (watchdog will pick it up on schedule)
-- `REFUNDED` → re-publish `payment.refunded`
-
-This handles Kafka at-least-once delivery without double-charging.
+Before saving, `processPayment` checks whether a payment record already exists for
+`orderId`. If one does (Kafka at-least-once redelivery), the command is skipped whatever
+the record's status: no reset, no new charge, nothing re-published. The worker that
+settles the payment sends its event.
 
 ### DLQ (Dead Letter Queue)
 
@@ -86,7 +91,8 @@ chronological replay). `notification-service` consumes the DLQ and sends an admi
 
 | Method | Path                            | Auth | Description                   |
 | ------ | ------------------------------- | ---- | ----------------------------- |
-| `GET`  | `/api/payments/order/{orderId}` | Yes  | Get payment status by order   |
+| `GET`  | `/api/payments/{orderId}`        | Yes  | Get the payment of an order   |
+| `GET`  | `/api/payments/{orderId}/status` | Yes  | Get only its status           |
 
 ---
 
@@ -94,12 +100,12 @@ chronological replay). `notification-service` consumes the DLQ and sends an admi
 
 | Topic               | Direction | Carries                                            | Partitions |
 | ------------------- | --------- | -------------------------------------------------- | ---------- |
-| `payment.cmd`       | Subscribe | PaymentChargeCommand / PaymentCancelCommand (unified, orderId key) | 3 |
-| `payment.succeeded` | Publish   | PaymentSucceededEvent (with PAY-xxx reference)     | 3          |
-| `payment.failed`    | Publish   | PaymentFailedEvent — saga compensates              | 3          |
-| `payment.refunded`  | Publish   | PaymentRefundedEvent (after Cancel)                | 3          |
+| `payment.cmd`       | Subscribe | PaymentChargeCommand / PaymentCancelCommand (unified, orderId key) | 10 |
+| `payment.succeeded` | Publish   | PaymentSucceededEvent (with PAY-xxx reference)     | 10         |
+| `payment.failed`    | Publish   | PaymentFailedEvent — saga compensates              | 10         |
+| `payment.refunded`  | Publish   | PaymentRefundedEvent (after Cancel)                | 10         |
 | `payment.dlq`       | Publish   | PaymentFailedEvent (retries exhausted)             | **1**      |
-| `notification.send` | Publish   | NotificationSendCommand (admin alert on DLQ)       | 3          |
+| `notification.send` | Publish   | NotificationSendCommand (admin alert on DLQ)       | 10         |
 
 Single-partition `payment.dlq` preserves strict chronological ordering across all orders
 so admins can reconstruct the failure timeline.
@@ -111,11 +117,11 @@ so admins can reconstruct the failure timeline.
 ```
 1. Saga → payment.cmd PaymentChargeCommand { sagaId, orderId, userId, amount }
 2. Consumer thread: idempotency check, INSERT payments(PENDING, nextRetryAt=now), return
-3. Watchdog tick (within ~2 s):
-     ├─ claim lease (UPDATE nextRetryAt = now + 30s)
-     ├─ gateway.charge(amount) → returns { transactionId=PAY-xxx, status=SUCCESS }
-     └─ UPDATE payments SET status=SUCCESS, payment_reference=PAY-xxx
-4. Publish payment.succeeded → saga proceeds to confirm ticket
+3. A free watchdog worker (within ~200 ms; 8 workers, each looping on its own):
+     ├─ TX: lock the row (FOR UPDATE SKIP LOCKED), claim lease (nextRetryAt = now + 30s)
+     ├─ gateway.charge(orderId, attempt) → returns reference PAY-xxx
+     └─ TX: UPDATE payments SET status=SUCCESS, payment_reference=PAY-xxx
+4. After that commit: publish payment.succeeded → saga proceeds to confirm ticket
 ```
 
 ## Failure flows
@@ -138,15 +144,16 @@ the failure is deterministic; production version could classify 4xx vs 5xx and s
 ```
 Saga → payment.cmd PaymentCancelCommand
   → if payment SUCCESS → gateway.refund(reference) → UPDATE status=REFUNDED → publish payment.refunded
-  → if payment PENDING → mark CANCELLATION_REQUESTED → watchdog skips it
+  → if payment PENDING → mark CANCELLATION_REQUESTED → a worker ends it FAILED, uncharged
+                         (or, if a charge is in flight and succeeds, refunds it)
 ```
 
 ### Duplicate command (Kafka redelivery)
 
 ```
 PaymentChargeCommand arrives again for same orderId
-  → existing payment found in SUCCESS state
-  → re-publish payment.succeeded (no new gateway call)
+  → existing payment found (any status)
+  → command skipped: no new gateway call, nothing re-published
 ```
 
 ---
@@ -155,22 +162,23 @@ PaymentChargeCommand arrives again for same orderId
 
 ```sql
 id                  UUID PRIMARY KEY
-order_id            VARCHAR(36) NOT NULL
-user_id             VARCHAR(36) NOT NULL
+order_id            VARCHAR(255) NOT NULL UNIQUE
+user_id             VARCHAR(255) NOT NULL
+ticket_id           VARCHAR(255) NOT NULL
 saga_id             VARCHAR(36)                        -- for watchdog → publisher path
 trace_id            VARCHAR(64)
-amount              NUMERIC(19,2)
-currency            VARCHAR(3)
-status              VARCHAR(30)                        -- PENDING | SUCCESS | FAILED | CANCELLATION_REQUESTED | REFUNDED
+amount              NUMERIC(19,2) NOT NULL
+status              VARCHAR(32)                        -- PENDING | SUCCESS | FAILED | CANCELLATION_REQUESTED | REFUNDED
 attempt_count       INT  DEFAULT 0
-next_retry_at       TIMESTAMPTZ                        -- claim-lease window
-payment_reference   VARCHAR(128)                       -- external transaction ID
-failure_reason      VARCHAR(255)
+next_retry_at       TIMESTAMPTZ                        -- when a worker may take it: now, end of backoff, or end of claim lease
+charge_deadline     TIMESTAMPTZ                        -- end of the ticket hold; no charge starts after it (V4)
+payment_reference   VARCHAR(255)                       -- external transaction ID
+failure_reason      VARCHAR(512)
 version             BIGINT                             -- @Version optimistic lock
 created_at, updated_at TIMESTAMPTZ
 
 -- Partial indexes
-idx_payments_retry_due  ON (next_retry_at) WHERE status = 'PENDING'   -- watchdog query
+idx_payments_retry_due  ON (next_retry_at) WHERE status IN ('PENDING', 'CANCELLATION_REQUESTED')  -- watchdog query (V4)
 idx_payments_pending    ON (created_at)    WHERE status = 'PENDING'   -- admin view
 idx_payments_success    ON (created_at DESC) WHERE status = 'SUCCESS' -- revenue reports
 ```
@@ -181,4 +189,4 @@ idx_payments_success    ON (created_at DESC) WHERE status = 'SUCCESS' -- revenue
 
 - **PostgreSQL** (`payment_db`) — payment records + partial indexes
 - **Kafka** — consume `payment.cmd`; publish `payment.succeeded`, `payment.failed`, `payment.refunded`, `payment.dlq`, `notification.send`
-- **External payment gateway** — configured via `payment.gateway.url` / API key
+- **External payment gateway** — simulated in-process by `ExternalPaymentGateway` (80% of charges succeed); no URL or API key yet

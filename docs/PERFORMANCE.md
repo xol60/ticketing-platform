@@ -12,7 +12,7 @@ stalls. Cross-cutting because it touches every service that consumes Kafka.
 | Order API ingress              | ~2,000 req/s                                                  | Nginx `limit_req` (200r/s/IP × keepalive) |
 | Kafka consumer (per listener)  | ~600 msg/s @ concurrency=3; ~2,000 msg/s on `ticket.cmd` @ concurrency=10 | threads × ~5 ms DB tx        |
 | End-to-end saga (10 hops)      | < 1 s p50, < 2 s p99                                          | Race-test measured                        |
-| Payment retry watchdog         | 50 payments / 2 s tick                                        | `BATCH_SIZE=50`, `fixedDelay=2 s`         |
+| Payment watchdog workers       | 8 payments in flight; an idle worker looks again every 200 ms | `payment.watchdog.workers`, master pool 10 |
 | SSE connections per pod        | ~10,000                                                       | Nginx `worker_connections × cores`        |
 
 > Measured on a dev machine (2026-12-06): see **Measured limits on a dev machine** right below.
