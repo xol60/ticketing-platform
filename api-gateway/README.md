@@ -110,8 +110,15 @@ spring.cloud.gateway.server.webflux:
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GATEWAY_TRUSTED_PROXIES` | private + loopback addresses (regex) | Callers whose `X-Forwarded-*` headers are kept. Since Gateway 4.3 the headers are stripped from any other caller before the request goes downstream; auth-service reads `X-Forwarded-For` as the client IP of each login and refresh, so nginx must match |
+| `GATEWAY_TRUSTED_PROXIES` | private + loopback addresses (regex) | Callers whose `X-Forwarded-*` headers are kept. Since Gateway 4.3 the headers are stripped from any other caller before the request goes downstream, and every `X-Forwarded-For` value must match the regex too, so a public client address is dropped and only nginx's remains |
 | `GATEWAY_CORS_ALLOWED_ORIGINS` | `http://localhost:[*],http://127.0.0.1:[*]` | Other origins allowed to read credentialed responses; `AuthFilter` uses the same list for its Origin check on cookie requests |
+
+**Client IP.** Because of that filtering, `X-Forwarded-For` does not carry a public
+client address past the gateway. nginx also sets `X-Real-IP` to its TCP peer on every
+`/api` location (overwriting any value the client sent), and the gateway passes that
+header unchanged. `RateLimitFilter` and auth-service (the IP stored with each login and
+refresh) read `X-Real-IP` first, then the first `X-Forwarded-For` entry, then the socket
+address — `common-lib` `ClientIp`. `ClientIpForwardingTest` pins the gateway behaviour.
 
 ---
 

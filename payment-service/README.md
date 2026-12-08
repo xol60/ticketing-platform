@@ -93,6 +93,13 @@ chronological replay). `notification-service` consumes the DLQ and sends an admi
 | ------ | ------------------------------- | ---- | ----------------------------- |
 | `GET`  | `/api/payments/{orderId}`        | Yes  | Get the payment of an order   |
 | `GET`  | `/api/payments/{orderId}/status` | Yes  | Get only its status           |
+| `GET`  | `/internal/payments/{orderId}`   | No (network boundary; nginx forwards only `/api/`) | Plain `PaymentResponse` or 404; saga-orchestrator asks when `payment.succeeded`/`failed` never arrived |
+
+Both read a Redis copy first (`payment:view:{orderId}`, 5 min), else the read replica.
+Only settled payments (SUCCESS, FAILED, REFUNDED) are copied; PENDING is always read
+from the database. A status change writes the copy after its commit, and the copy
+keeps the row's `@Version`: an older write never replaces a newer one, so a late
+reader cannot put SUCCESS back over REFUNDED (`PaymentReadCache`).
 
 ---
 
@@ -188,5 +195,6 @@ idx_payments_success    ON (created_at DESC) WHERE status = 'SUCCESS' -- revenue
 ## Dependencies
 
 - **PostgreSQL** (`payment_db`) — payment records + partial indexes
+- **Redis** — copies of settled payments for the read API; master-sticky flags for read routing
 - **Kafka** — consume `payment.cmd`; publish `payment.succeeded`, `payment.failed`, `payment.refunded`, `payment.dlq`, `notification.send`
 - **External payment gateway** — simulated in-process by `ExternalPaymentGateway` (80% of charges succeed); no URL or API key yet

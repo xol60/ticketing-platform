@@ -2,6 +2,8 @@ package com.ticketing.saga.service;
 
 import com.ticketing.common.events.*;
 import com.ticketing.common.exception.ErrorCode;
+import com.ticketing.saga.client.PaymentStatusClient;
+import com.ticketing.saga.client.PaymentStatusClient.PaymentView;
 import com.ticketing.saga.kafka.SagaCommandPublisher;
 import com.ticketing.saga.model.SagaState;
 import com.ticketing.saga.model.SagaStatus;
@@ -12,6 +14,7 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
@@ -22,13 +25,20 @@ public class SagaOrchestrator {
     private static final Duration STUCK_THRESHOLD = Duration.ofMinutes(5);
     /** How long a user has to confirm a price change before the watchdog cancels the saga. */
     private static final Duration PRICE_CONFIRM_TIMEOUT = Duration.ofSeconds(30);
+    /** A saga waiting this long for its payment's outcome asks payment-service (reconcilePayments). */
+    static final Duration PAYMENT_CHECK_AFTER = Duration.ofSeconds(30);
+    /** At most this many sagas are asked about per tick, the longest-waiting first. */
+    static final int      PAYMENT_CHECKS_PER_TICK = 100;
 
     private final SagaStateStore       stateStore;
     private final SagaCommandPublisher publisher;
+    private final PaymentStatusClient  payments;
 
-    public SagaOrchestrator(SagaStateStore stateStore, SagaCommandPublisher publisher) {
+    public SagaOrchestrator(SagaStateStore stateStore, SagaCommandPublisher publisher,
+                            PaymentStatusClient payments) {
         this.stateStore = stateStore;
         this.publisher  = publisher;
+        this.payments   = payments;
     }
 
     // -------------------------------------------------------------------------
@@ -399,19 +409,30 @@ public class SagaOrchestrator {
     // -------------------------------------------------------------------------
 
     public void compensateSaga(String sagaId, String reason) {
+        compensateSaga(sagaId, reason, null);
+    }
+
+    /**
+     * @param statusBefore the status the saga had before its caller set it to
+     *                     COMPENSATING; null to go by the status as loaded
+     */
+    void compensateSaga(String sagaId, String reason, SagaStatus statusBefore) {
         SagaState state = loadOrWarn(sagaId);
         if (state == null) return;
+        SagaStatus was = statusBefore != null ? statusBefore : state.getStatus();
 
-        log.warn("Compensating saga: sagaId={} status={} reason={}", sagaId, state.getStatus(), reason);
+        log.warn("Compensating saga: sagaId={} status={} reason={}", sagaId, was, reason);
 
         // ── Payment safety net ───────────────────────────────────────────────
         // compensateSaga() is called for sagas stuck in ANY active state — including
         // PRICING_LOCKED (payment in flight) and PAYMENT_CHARGED (payment done, ticket
-        // not yet confirmed).  Both require a cancel/refund command.
-        if (state.getStatus() == SagaStatus.PRICING_LOCKED) {
+        // not yet confirmed).  Both require a cancel/refund command. Decided on the
+        // status before COMPENSATING: the stuck-saga watchdog saves COMPENSATING
+        // first, so the status loaded here never says where the saga was.
+        if (was == SagaStatus.PRICING_LOCKED) {
             log.warn("compensateSaga: PRICING_LOCKED — sending payment cancel (in-flight) sagaId={}", sagaId);
             publisher.sendPaymentCancelCommand(sagaId, sagaId, state.getOrderId(), null);
-        } else if (state.getStatus() == SagaStatus.PAYMENT_CHARGED) {
+        } else if (was == SagaStatus.PAYMENT_CHARGED) {
             log.warn("compensateSaga: PAYMENT_CHARGED — sending payment cancel (refund) sagaId={}", sagaId);
             publisher.sendPaymentCancelCommand(sagaId, sagaId, state.getOrderId(), state.getPaymentReference());
         }
@@ -501,10 +522,11 @@ public class SagaOrchestrator {
                         state.getSagaId(), state.getStatus(),
                         state.getLastUpdatedAt(), state.getCurrentStep());
                 try {
+                    SagaStatus before = state.getStatus();
                     state.setStatus(SagaStatus.COMPENSATING);
                     state.setLastUpdatedAt(Instant.now());
                     stateStore.save(state);
-                    compensateSaga(state.getSagaId(), ErrorCode.SAGA_STUCK.name());
+                    compensateSaga(state.getSagaId(), ErrorCode.SAGA_STUCK.name(), before);
                     stuckCount++;
                 } catch (Exception e) {
                     log.error("Watchdog failed to compensate stuck saga sagaId={}: {}",
@@ -517,6 +539,72 @@ public class SagaOrchestrator {
             log.warn("Watchdog: handled {} stuck/timed-out saga(s)", stuckCount);
         } else {
             log.debug("Watchdog: no stuck sagas found (scanned {} stale candidates)", staleSagas.size());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Reconcile: sagas that heard nothing back from payment, every 10 seconds
+    // -------------------------------------------------------------------------
+
+    /**
+     * payment.succeeded / payment.failed can be lost: payment-service sends
+     * them after its commit and only logs a failed send. A saga left in
+     * PRICING_LOCKED would wait until the ticket's hold ends, then fail the
+     * order and refund a charge that went through.
+     *
+     * <p>A saga waiting longer than {@link #PAYMENT_CHECK_AFTER} asks
+     * payment-service how the payment stands and goes on as if the event had
+     * arrived. A payment still in progress, unknown, or unreachable is asked
+     * about again next tick; the ticket release and the stuck-saga watchdog stay
+     * as the backstops.
+     *
+     * <p>30 s: a payment normally settles within a second, a declined one within
+     * about 20 s (backoffs 5 s + 15 s). The ticket's hold (120 s, released 60 s
+     * after) leaves time to confirm it once the saga goes on.
+     */
+    @Scheduled(fixedDelay = 10_000)
+    public void reconcilePayments() {
+        Instant threshold = Instant.now().minus(PAYMENT_CHECK_AFTER);
+        List<SagaState> waiting = stateStore.scanStaleSagas(threshold).stream()
+                .filter(s -> s.getStatus() == SagaStatus.PRICING_LOCKED)
+                .filter(s -> s.getLastUpdatedAt() != null && s.getLastUpdatedAt().isBefore(threshold))
+                .sorted(Comparator.comparing(SagaState::getLastUpdatedAt))
+                .limit(PAYMENT_CHECKS_PER_TICK)
+                .toList();
+        for (SagaState state : waiting) {
+            try {
+                reconcilePayment(state);
+            } catch (Exception e) {
+                log.error("Payment reconcile failed for sagaId={}: {}", state.getSagaId(), e.getMessage(), e);
+            }
+        }
+    }
+
+    /**
+     * Goes on with the saga as the payment's event would have. The handlers
+     * load the saga again and check its status, so a real event that arrives
+     * meanwhile wins and this does nothing.
+     */
+    private void reconcilePayment(SagaState state) {
+        PaymentView payment = payments.find(state.getOrderId()).orElse(null);
+        if (payment == null) return;
+        String sagaId = state.getSagaId();
+        switch (payment.status()) {
+            case "SUCCESS" -> {
+                log.warn("No payment.succeeded for sagaId={} after {}s, payment-service says SUCCESS ref={}: continuing",
+                        sagaId, PAYMENT_CHECK_AFTER.toSeconds(), payment.paymentReference());
+                onPaymentSucceeded(new PaymentSucceededEvent(sagaId, sagaId,
+                        state.getOrderId(), state.getUserId(), payment.amount(), payment.paymentReference()));
+            }
+            case "FAILED", "REFUNDED" -> {
+                String reason = payment.failureReason() != null
+                        ? payment.failureReason() : "PAYMENT_" + payment.status();
+                log.warn("No payment.failed for sagaId={} after {}s, payment-service says {} ({}): compensating",
+                        sagaId, PAYMENT_CHECK_AFTER.toSeconds(), payment.status(), reason);
+                onPaymentFailed(new PaymentFailedEvent(sagaId, sagaId,
+                        state.getOrderId(), state.getUserId(), reason, payment.attemptCount()));
+            }
+            default -> { }   // PENDING, CANCELLATION_REQUESTED: payment-service is still on it
         }
     }
 

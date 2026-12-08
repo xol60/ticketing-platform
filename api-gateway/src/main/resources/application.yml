@@ -23,10 +23,12 @@ spring:
             response-timeout: 30s
           # Which callers may set X-Forwarded-For / -Proto / -Host. From Gateway
           # 4.3 these headers are stripped before the request goes downstream
-          # unless the caller's address matches this regex. auth-service reads
-          # X-Forwarded-For as the client IP of each login and refresh, so nginx
-          # must be trusted. Default: private and loopback addresses (nginx in
-          # the Docker network). Override with GATEWAY_TRUSTED_PROXIES.
+          # unless the caller's address matches this regex, and each
+          # X-Forwarded-For value must match it too: a public client address is
+          # dropped, only nginx's remains. So services take the client IP from
+          # X-Real-IP, which nginx sets and the gateway passes unchanged
+          # (common-lib ClientIp). Default: private and loopback addresses (nginx
+          # in the Docker network). Override with GATEWAY_TRUSTED_PROXIES.
           trusted-proxies: '${GATEWAY_TRUSTED_PROXIES:10\..*|172\.(1[6-9]|2[0-9]|3[01])\..*|192\.168\..*|127\..*|0:0:0:0:0:0:0:1}'
           default-filters:
             - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin

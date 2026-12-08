@@ -1,6 +1,7 @@
 package com.ticketing.saga.service;
 
 import com.ticketing.common.events.*;
+import com.ticketing.saga.client.PaymentStatusClient;
 import com.ticketing.saga.kafka.SagaCommandPublisher;
 import com.ticketing.saga.model.SagaState;
 import com.ticketing.saga.model.SagaStatus;
@@ -27,6 +28,7 @@ class SagaOrchestratorTest {
 
     @Mock SagaStateStore       stateStore;
     @Mock SagaCommandPublisher publisher;
+    @Mock PaymentStatusClient  payments;
 
     @InjectMocks SagaOrchestrator orchestrator;
 

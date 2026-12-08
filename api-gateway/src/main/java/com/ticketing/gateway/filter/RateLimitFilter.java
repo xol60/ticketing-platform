@@ -1,6 +1,7 @@
 package com.ticketing.gateway.filter;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.ticketing.common.http.ClientIp;
 import com.ticketing.gateway.config.GatewayProperties;
 import com.ticketing.gateway.ratelimit.SlidingWindowRateLimiter;
 import lombok.RequiredArgsConstructor;
@@ -88,14 +89,18 @@ public class RateLimitFilter implements GlobalFilter, Ordered {
         }
     }
 
+    /**
+     * X-Real-IP first: nginx overwrites it with the real peer, whereas the first
+     * X-Forwarded-For entry is whatever the client sent, so a client could pick a
+     * new address per request and never hit its limit (see ClientIp).
+     */
     private String resolveIp(ServerWebExchange exchange) {
-        // Honour X-Forwarded-For from Nginx
-        String forwarded = exchange.getRequest().getHeaders().getFirst("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
-        return Optional.ofNullable(exchange.getRequest().getRemoteAddress())
-                .map(InetSocketAddress::getHostString)
-                .orElse("unknown");
+        var headers = exchange.getRequest().getHeaders();
+        return ClientIp.resolve(
+                headers.getFirst(ClientIp.X_REAL_IP),
+                headers.getFirst(ClientIp.X_FORWARDED_FOR),
+                Optional.ofNullable(exchange.getRequest().getRemoteAddress())
+                        .map(InetSocketAddress::getHostString)
+                        .orElse(null));
     }
 }

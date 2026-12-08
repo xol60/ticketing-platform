@@ -16,6 +16,7 @@ compensates stuck sagas.
 - React to success/failure events from each participant
 - Trigger compensation (rollback) in reverse order on any failure
 - Detect and recover stuck sagas via a scheduled watchdog (partial-index assisted)
+- Ask payment-service directly when a payment's outcome event never arrives
 
 ---
 
@@ -70,10 +71,15 @@ PaymentEventConsumer       (Kafka: payment.succeeded, payment.failed, payment.re
         ├─ transition state machine
         └─ send next command OR start compensation
 
-SagaWatchdog (Spring @Scheduled, fixedDelay = 30s)
+watchdogScanForStuckSagas (Spring @Scheduled, fixedDelay = 60s)
   └─ findByStatusNotInAndUpdatedAtBefore(TERMINAL, threshold)
      uses partial index idx_saga_states_active_stale — query returns 0 rows
      in healthy state, scan terminates immediately. Stuck sagas hit compensateSaga().
+
+reconcilePayments (Spring @Scheduled, fixedDelay = 10s)
+  └─ same query; PRICING_LOCKED sagas waiting > 30s, at most 100 per tick
+     └─ PaymentStatusClient → GET payment-service /internal/payments/{orderId}
+        (common-lib Downstream: pooled HTTP client + circuit breaker)
 ```
 
 ---
@@ -154,16 +160,40 @@ ticket.released (admin override) → compensateSaga()
               └─ order.failed
 ```
 
+### Payment outcome event lost (reconcile)
+
+payment-service sends `payment.succeeded` / `payment.failed` after its commit and
+only logs a failed send, so either can be lost.
+
+```
+reconcilePayments @Scheduled (10s), PRICING_LOCKED for > 30s
+  └─ GET payment-service /internal/payments/{orderId}
+       SUCCESS             → onPaymentSucceeded(...)  → ticket.cmd Confirm
+       FAILED / REFUNDED   → onPaymentFailed(...)     → compensateSaga()
+       PENDING / CANCELLATION_REQUESTED / 404 / error → ask again next tick
+```
+
+30s: a payment normally settles within a second, a declined one within about
+20s (backoffs 5s + 15s). The ticket hold (120s, released 60s after) still leaves
+time to confirm the ticket. A late real event finds the saga moved on and is
+dropped by the status check; a second `ticket.cmd Confirm` for the same order is
+a no-op in ticket-service.
+
 ### Stuck saga (watchdog)
 
 ```
-SagaWatchdog @Scheduled (30s)
+watchdogScanForStuckSagas @Scheduled (60s)
   └─ SELECT * FROM saga_states
      WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')
-       AND updated_at < now() - INTERVAL '60s'
+       AND updated_at < now() - INTERVAL '5 minutes'
      /* uses partial index idx_saga_states_active_stale */
-  └─ compensateSaga(reason='SAGA_STUCK')
+  └─ status := COMPENSATING, then compensateSaga(reason='SAGA_STUCK')
+       was PRICING_LOCKED  → payment.cmd Cancel (refunded if it charged)
+       was PAYMENT_CHARGED → payment.cmd Cancel with the reference (refund)
 ```
+
+Cancel or refund is decided on the status the saga had before COMPENSATING was
+saved; `compensateSaga` reloads the saga and would otherwise only see COMPENSATING.
 
 The query is O(stuck) instead of O(N): the partial index excludes terminal rows,
 so under healthy load the scan returns 0 rows and terminates immediately.
@@ -205,4 +235,5 @@ idx_saga_states_active_stale    ON (updated_at) WHERE status NOT IN (terminal)
 
 - **Postgres** — durable saga state (single source of truth)
 - **Redis** — write-through cache for fast saga lookups
-- **Kafka** — all communication; no direct HTTP between services
+- **Kafka** — all commands and events
+- **payment-service** (HTTP, `/internal/payments/{orderId}`) — only to recover a lost payment event

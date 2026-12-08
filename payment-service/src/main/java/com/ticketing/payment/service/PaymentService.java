@@ -1,6 +1,5 @@
 package com.ticketing.payment.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ticketing.common.events.PaymentCancelCommand;
 import com.ticketing.common.events.PaymentChargeCommand;
 import com.ticketing.common.events.NotificationSendCommand;
@@ -13,10 +12,7 @@ import com.ticketing.payment.kafka.PaymentEventPublisher;
 import com.ticketing.payment.mapper.PaymentMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.cache.annotation.CacheEvict;
-import org.springframework.cache.annotation.Cacheable;
 import org.springframework.dao.OptimisticLockingFailureException;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionCallback;
@@ -25,6 +21,7 @@ import org.springframework.transaction.support.TransactionTemplate;
 import java.math.BigDecimal;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Optional;
 import java.util.UUID;
 
 /**
@@ -79,15 +76,11 @@ public class PaymentService {
     /** How many times a read-modify-save that lost a race with another thread is run. */
     static final int      CONFLICT_RUNS = 3;
 
-    private static final String   REDIS_PREFIX = "payment:";
-    private static final Duration REDIS_TTL    = Duration.ofMinutes(5);
-
     private final PaymentRepository      paymentRepository;
     private final ExternalPaymentGateway gateway;
     private final PaymentEventPublisher  publisher;
     private final PaymentMapper          mapper;
-    private final RedisTemplate<String, String> redisTemplate;
-    private final ObjectMapper           objectMapper;
+    private final PaymentReadCache       readCache;
     private final TransactionTemplate    txTemplate;
 
     // ── Command: charge ──────────────────────────────────────────────────────
@@ -99,7 +92,6 @@ public class PaymentService {
      * no sleeping.  The actual gateway call is handled by
      * {@link com.ticketing.payment.watchdog.PaymentRetryWatchdog}.
      */
-    @CacheEvict(value = "payments", key = "#cmd.orderId")
     public void processPayment(PaymentChargeCommand cmd) {
         log.info("[PaymentService] Scheduling payment for orderId={} sagaId={}", cmd.getOrderId(), cmd.getSagaId());
 
@@ -246,7 +238,7 @@ public class PaymentService {
         fresh.setPaymentReference(ref);
         fresh.setNextRetryAt(null);
         paymentRepository.save(fresh);
-        redisTemplate.delete(REDIS_PREFIX + fresh.getOrderId());
+        readCache.putAfterCommit(fresh);
         if (cancelled) {
             log.warn("[Watchdog] Cancellation mid-flight for orderId={} — refunding ref={}", job.orderId(), ref);
         } else {
@@ -294,7 +286,6 @@ public class PaymentService {
      * {@code @Version} check; for the cancel that would mean the cancel is lost,
      * so it runs again on the new state (see {@link #inTxRetryingOnConflict}).
      */
-    @CacheEvict(value = "payments", key = "#cmd.orderId")
     public void cancelPayment(PaymentCancelCommand cmd) {
         log.warn("[PaymentService] Cancel requested for orderId={} sagaId={} ref={}",
                 cmd.getOrderId(), cmd.getSagaId(), cmd.getPaymentReference());
@@ -333,7 +324,7 @@ public class PaymentService {
                 log.info("[PaymentService] Cancel: marking CANCELLATION_REQUESTED orderId={}", cmd.getOrderId());
                 payment.setStatus(PaymentStatus.CANCELLATION_REQUESTED);
                 paymentRepository.save(payment);
-                redisTemplate.delete(REDIS_PREFIX + cmd.getOrderId());
+                readCache.putAfterCommit(payment);
                 return null;
             }
             case SUCCESS -> {
@@ -343,7 +334,7 @@ public class PaymentService {
                 payment.setStatus(PaymentStatus.REFUNDED);
                 payment.setNextRetryAt(null);
                 paymentRepository.save(payment);
-                redisTemplate.delete(REDIS_PREFIX + cmd.getOrderId());
+                readCache.putAfterCommit(payment);
                 return new Refund(payment.getPaymentReference(), payment.getAmount(), payment.getUserId());
             }
             case CANCELLATION_REQUESTED, REFUNDED -> {
@@ -361,28 +352,15 @@ public class PaymentService {
 
     // ── Read path ────────────────────────────────────────────────────────────
 
+    /** Redis copy first (settled payments only, see {@link PaymentReadCache}), else the read replica. */
     @Transactional(readOnly = true)
-    // sync=true: stampede protection — coalesce concurrent misses on the same orderId.
-    @Cacheable(value = "payments", key = "#orderId", sync = true)
     public PaymentResponse getPaymentByOrderId(String orderId) {
-        String cached = redisTemplate.opsForValue().get(REDIS_PREFIX + orderId);
-        if (cached != null) {
-            try {
-                return objectMapper.readValue(cached, PaymentResponse.class);
-            } catch (Exception e) {
-                log.warn("[PaymentService] Redis cache deser failed for orderId={}", orderId);
-            }
-        }
+        Optional<PaymentResponse> copy = readCache.get(orderId);
+        if (copy.isPresent()) return copy.get();
         Payment payment = paymentRepository.findByOrderId(orderId)
                 .orElseThrow(() -> new com.ticketing.payment.exception.PaymentNotFoundException(orderId));
-        PaymentResponse response = mapper.toResponse(payment);
-        try {
-            redisTemplate.opsForValue().set(REDIS_PREFIX + orderId,
-                    objectMapper.writeValueAsString(response), REDIS_TTL);
-        } catch (Exception e) {
-            log.warn("[PaymentService] Failed to cache payment for orderId={}", orderId);
-        }
-        return response;
+        readCache.put(payment);
+        return mapper.toResponse(payment);
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -412,7 +390,7 @@ public class PaymentService {
         payment.setFailureReason(reason);
         payment.setNextRetryAt(null);
         paymentRepository.save(payment);
-        redisTemplate.delete(REDIS_PREFIX + payment.getOrderId());
+        readCache.putAfterCommit(payment);
     }
 
     /** Ends a payment whose attempts all failed. The events go out via {@link #publishFailed}. */
@@ -422,7 +400,7 @@ public class PaymentService {
         payment.setNextRetryAt(null);
         payment.setAttemptCount(MAX_ATTEMPTS);
         paymentRepository.save(payment);
-        redisTemplate.delete(REDIS_PREFIX + payment.getOrderId());
+        readCache.putAfterCommit(payment);
         log.error("[PaymentService] Payment FAILED after {} attempts orderId={}",
                 MAX_ATTEMPTS, payment.getOrderId());
     }

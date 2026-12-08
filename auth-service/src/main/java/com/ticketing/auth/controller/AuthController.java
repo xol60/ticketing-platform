@@ -7,6 +7,7 @@ import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.service.AuthService;
 import com.ticketing.auth.service.IssuedTokens;
 import com.ticketing.common.dto.ApiResponse;
+import com.ticketing.common.http.ClientIp;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.validation.Valid;
@@ -138,12 +139,12 @@ public class AuthController {
         return ApiResponse.ok(issued.body());
     }
 
+    /** X-Real-IP first: the gateway drops public addresses from X-Forwarded-For (see ClientIp). */
     private String resolveIp(HttpServletRequest request) {
-        String forwarded = request.getHeader("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
-        return request.getRemoteAddr();
+        return ClientIp.resolve(
+                request.getHeader(ClientIp.X_REAL_IP),
+                request.getHeader(ClientIp.X_FORWARDED_FOR),
+                request.getRemoteAddr());
     }
 
     private String extractBearer(String authHeader) {

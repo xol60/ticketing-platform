@@ -1,6 +1,5 @@
 package com.ticketing.payment.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ticketing.common.events.PaymentChargeCommand;
 import com.ticketing.payment.domain.model.Payment;
 import com.ticketing.payment.domain.model.PaymentStatus;
@@ -21,7 +20,6 @@ import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -241,10 +239,9 @@ class PaymentWatchdogConcurrencyTest {
         }
     }
 
-    @SuppressWarnings("unchecked")
     private PaymentService newService() {
         return new PaymentService(paymentRepository, gateway, publisher,
-                mock(PaymentMapper.class), mock(RedisTemplate.class), new ObjectMapper(),
+                mock(PaymentMapper.class), mock(PaymentReadCache.class),
                 new TransactionTemplate(transactionManager));
     }
 

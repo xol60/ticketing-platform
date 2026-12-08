@@ -1,6 +1,5 @@
 package com.ticketing.payment.service;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.ticketing.common.events.PaymentCancelCommand;
 import com.ticketing.common.events.PaymentChargeCommand;
 import com.ticketing.payment.domain.model.Payment;
@@ -20,7 +19,6 @@ import org.springframework.boot.autoconfigure.transaction.TransactionAutoConfigu
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
-import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
@@ -95,13 +93,12 @@ class PaymentChargeDeadlineTest {
     PaymentService         service;
 
     @BeforeEach
-    @SuppressWarnings("unchecked")
     void wire() {
         paymentRepository.deleteAll();
         gateway = mock(ExternalPaymentGateway.class);
         publisher = mock(PaymentEventPublisher.class);
         service = new PaymentService(paymentRepository, gateway, publisher,
-                mock(PaymentMapper.class), mock(RedisTemplate.class), new ObjectMapper(),
+                mock(PaymentMapper.class), mock(PaymentReadCache.class),
                 new TransactionTemplate(transactionManager));
     }
 
