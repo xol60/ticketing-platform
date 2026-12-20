@@ -50,12 +50,12 @@ agent:
   # made-up facet reads exactly like a real one. Everything under `validation`
   # below exists because of it.
   ollama:
-    # False runs the service without any model: labels can be read, search and
-    # chat ignore the message, and new events wait in Kafka.
-    enabled: ${OLLAMA_ENABLED:true}
     base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
 
     llm:
+      # False never calls this model. Labels still work; search and chat ignore
+      # the message, and new events wait in Kafka.
+      enabled: ${OLLAMA_LLM_ENABLED:true}
       model: ${OLLAMA_LLM_MODEL:qwen3:8b}
       # Zero, always. Ingestion is extraction, not writing — the same
       # description must produce the same facets every run, or re-ingesting an

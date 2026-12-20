@@ -57,7 +57,7 @@ public class EventIngestConsumer {
             groupId   = "agent-service",
             // Reading an event needs the model. Without it, every message would
             // fail, so leave them in Kafka.
-            autoStartup = "${agent.ollama.enabled:true}",
+            autoStartup = "${agent.ollama.llm.enabled:true}",
             containerFactory = "kafkaListenerContainerFactory")
     public void onEvent(EventSearchIndexedEvent event, Acknowledgment ack) {
         if (event == null || event.getEventId() == null) {

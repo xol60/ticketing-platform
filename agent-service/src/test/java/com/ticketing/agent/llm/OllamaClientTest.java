@@ -40,24 +40,25 @@ class OllamaClientTest {
         ollama.stop(0);
     }
 
-    private void callBothModels() {
+    @Test
+    void switchedOffTheLlmIsNeverCalledButTheEmbeddingModelIs() {
+        properties.getOllama().getLlm().setEnabled(false);
         OllamaClient client = new OllamaClient(properties);
-        assertThatThrownBy(() -> client.embed("text", ""))
-                .isInstanceOf(OllamaClient.OllamaException.class);
+
         assertThatThrownBy(() -> client.generateJson("s", "u", new ObjectMapper().createObjectNode()))
                 .isInstanceOf(OllamaClient.OllamaException.class);
-    }
-
-    @Test
-    void switchedOffItNeverCallsOllama() {
-        properties.getOllama().setEnabled(false);
-        callBothModels();
         assertThat(calls).hasValue(0);
+
+        assertThatThrownBy(() -> client.embed("text", ""))
+                .isInstanceOf(OllamaClient.OllamaException.class);
+        assertThat(calls).hasValue(1);
     }
 
     @Test
-    void switchedOnItDoes() {
-        callBothModels();
-        assertThat(calls).hasValue(2);
+    void switchedOnTheLlmIsCalled() {
+        OllamaClient client = new OllamaClient(properties);
+        assertThatThrownBy(() -> client.generateJson("s", "u", new ObjectMapper().createObjectNode()))
+                .isInstanceOf(OllamaClient.OllamaException.class);
+        assertThat(calls).hasValue(1);
     }
 }

@@ -63,6 +63,7 @@ class FakeOverture(BaseHTTPRequestHandler):
     events: list = []
     search_hits: list = []
     labels: dict | None = {}  # None: agent-service is off
+    nearest: list | None = []  # None: the embedding model is off
     tickets: list = []
     broken_answer: tuple | None = None  # (status, body) sent for every request
     stuck = False
@@ -171,6 +172,8 @@ class FakeOverture(BaseHTTPRequestHandler):
             return
         if url.path == "/api/agent/search/labels" and self.labels is None:
             return self.reply(502, message="Upstream service error")
+        if url.path == "/api/agent/search/labels/nearest" and self.nearest is None:
+            return self.reply(500, message="Internal server error")
         if self.broken_answer:
             status, body = self.broken_answer
         else:
@@ -188,6 +191,9 @@ class FakeOverture(BaseHTTPRequestHandler):
             return {"hits": [{"id": event_id} for event_id in self.search_hits]}
         if path == "/api/agent/search/labels":
             return self.labels
+        if path == "/api/agent/search/labels/nearest":
+            self.asked.append(query["text"])
+            return self.nearest
         start = int(query["page"]) * int(query["size"])
         return {
             "totalAvailable": len(self.tickets),
@@ -201,6 +207,7 @@ class FakeOverture(BaseHTTPRequestHandler):
 class ToolTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         fresh = {"finished": threading.Event(), "orders": {}, "by_key": {}, "valid_login": {}}
+        fresh["asked"] = []  # texts sent to the embedding model
         self.fake = type("Fake", (FakeOverture,), fresh)
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), self.fake)
         threading.Thread(target=self.http.serve_forever, args=(0.01,)).start()
@@ -263,38 +270,45 @@ class FindEventsTest(ToolTest):
         found = await self.data("find_events", city="Saigon")
         self.assertIn("Hà Nội", found["note"])
 
-    async def test_label_filters_combine(self):
-        lively = {"atmosphere": ["high-energy-crowd"]}
-        music = {"format": ["live-music-concert"]}
-        self.fake.events = [event(name) for name in ("match", "calm", "race", "london")]
-        self.fake.events[3]["venueCity"] = "London"
+    def use_labels(self):
+        lively, calm = {"atmosphere": ["high-energy-crowd"]}, {"atmosphere": ["calm-and-unhurried"]}
+        music, race = {"format": ["live-music-concert"]}, {"format": ["motorsport-race"]}
         self.fake.labels = {
-            "match": lively | music | {"scale": ["broadcast-audience", "stadium-crowd"]},
-            "calm": music | {"atmosphere": ["calm-and-unhurried"], "scale": ["stadium-crowd"]},
-            "race": lively | {"format": ["motorsport-race"], "scale": ["stadium-crowd"]},
-            "london": lively | music | {"scale": ["stadium-crowd"]},
+            "concert": lively | music,
+            "london": lively | music,
+            "recital": calm | music,
+            "race": lively | race,
+            "no-mood": music,
         }
-        found = await self.data(
-            "find_events",
-            city="hanoi",
-            atmosphere="high-energy-crowd",
-            event_format="live-music-concert",
-            crowd="stadium-crowd",
-        )
-        self.assertEqual([item["event_id"] for item in found["events"]], ["match"])
-        self.assertEqual(found["events"][0]["labels"], self.fake.labels["match"])
-        self.assertIsNone(found["note"])
+        names = ("concert", "london", "recital", "race", "no-mood", "no-labels")
+        self.fake.events = [event(name) for name in names]
+        self.fake.events[1]["venueCity"] = "London"
 
-    async def test_says_how_many_events_have_no_label(self):
-        self.fake.events = [event(name) for name in ("match", "calm", "no-mood", "unknown")]
-        self.fake.labels = {
-            "match": {"atmosphere": ["high-energy-crowd"]},
-            "calm": {"atmosphere": ["calm-and-unhurried"]},
-            "no-mood": {"format": ["live-music-concert"]},
-        }
-        found = await self.data("find_events", atmosphere="high-energy-crowd")
-        self.assertEqual([item["event_id"] for item in found["events"]], ["match"])
+    async def test_filters_by_a_label(self):
+        self.use_labels()
+        found = await self.data(
+            "find_events", city="hanoi", labels=["high-energy-crowd"], label_fit="exact"
+        )
+        self.assertEqual([item["event_id"] for item in found["events"]], ["concert", "race"])
+        self.assertEqual(found["events"][0]["labels"], self.fake.labels["concert"])
+        self.assertIn("2 more events", found["note"])  # no-mood and no-labels
+        self.assertIsNone(found["warning"])
+        self.assertEqual({item["label_fit"] for item in found["events"]}, {"exact"})
+
+    async def test_an_event_needs_every_label(self):
+        self.use_labels()
+        both = ["high-energy-crowd", "live-music-concert"]
+        found = await self.data("find_events", city="hanoi", labels=both, label_fit="exact")
+        self.assertEqual([item["event_id"] for item in found["events"]], ["concert"])
+        # "race" is known to be no concert, so only the other two may still fit.
         self.assertIn("2 more events", found["note"])
+
+    async def test_refuses_a_label_that_the_model_made_up(self):
+        self.use_labels()
+        mixed = ["high-energy-crowd", "romantic"]
+        message = await self.error("find_events", labels=mixed, label_fit="exact")
+        self.assertIn("'romantic'", message)
+        self.assertIn("find_labels", message)
 
     async def test_works_without_labels_while_agent_service_is_off(self):
         self.fake.events = [event("a")]
@@ -302,16 +316,52 @@ class FindEventsTest(ToolTest):
         self.assertEqual(await self.ids(), ["a"])
 
     async def test_never_pretends_to_have_filtered_by_a_label(self):
-        self.fake.events = [event("a")]
+        self.use_labels()
         self.fake.labels = None
-        message = await self.error("find_events", atmosphere="high-energy-crowd")
-        self.assertIn("without them", message)
+        message = await self.error(
+            "find_events", labels=["high-energy-crowd"], label_fit="exact"
+        )
+        self.assertIn("without labels", message)
+
+    async def test_the_model_must_say_how_well_a_label_fits(self):
+        self.use_labels()
+        message = await self.error("find_events", labels=["calm-and-unhurried"])
+        self.assertIn("label_fit", message)
+
+    async def test_a_label_that_is_only_close_comes_with_a_warning(self):
+        self.use_labels()
+        found = await self.data(
+            "find_events", labels=["calm-and-unhurried"], label_fit="closest"
+        )
+        self.assertEqual([item["event_id"] for item in found["events"]], ["recital"])
+        self.assertEqual(next(iter(found)), "warning")  # before the events
+        self.assertIn("no label for what they asked", found["warning"])
+        self.assertIn("your own suggestion", found["warning"])
+        self.assertEqual(found["events"][0]["label_fit"], "closest")
 
     async def test_does_not_leak_other_fields(self):
         self.fake.events = [event("a")]
         result = await self.call("find_events")
         self.assertNotIn("private-owner-id", str(result))
         self.assertNotIn("A very long text", str(result))
+
+
+class FindLabelsTest(ToolTest):
+    async def test_offers_candidates_and_lets_the_model_choose(self):
+        self.fake.nearest = [
+            {"label": "stadium-crowd", "meaning": "Tens of thousands of people.", "score": 0.5551},
+            {"label": "high-energy-crowd", "meaning": "Loud and fast.", "score": 0.52},
+        ]
+        found = await self.data("find_labels", wish="sôi động")
+        self.assertEqual(self.fake.asked, ["sôi động"])
+        self.assertEqual(
+            found["candidates"], [self.fake.nearest[0] | {"score": 0.555}, self.fake.nearest[1]]
+        )
+        self.assertIn("label_fit 'closest'", found["next_step"])
+
+    async def test_says_what_to_do_while_the_model_is_off(self):
+        self.fake.nearest = None
+        self.assertIn("without labels", await self.error("find_labels", wish="lively"))
 
 
 class EventTicketsTest(ToolTest):
@@ -518,6 +568,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             read_only,
             {
+                "find_labels": True,
                 "find_events": True,
                 "get_event_tickets": True,
                 "place_order": False,

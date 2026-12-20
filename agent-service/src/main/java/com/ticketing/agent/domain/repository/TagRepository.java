@@ -42,6 +42,23 @@ public interface TagRepository extends JpaRepository<TagEntity, Integer> {
                                     @Param("topN") int topN);
 
     /**
+     * Nearest tags to a phrase, on any dim. For {@code EventLabels}, whose
+     * callers describe one wish without knowing the dims.
+     *
+     * @return rows of {@code [slug, description, similarity]}, strongest first
+     */
+    @Query(value = """
+            SELECT t.slug, t.description, (1 - (t.embedding <=> CAST(:vectorLiteral AS vector))) AS sim
+              FROM tag t
+             WHERE t.dim IS NOT NULL
+               AND t.embedding IS NOT NULL
+             ORDER BY t.embedding <=> CAST(:vectorLiteral AS vector)
+             LIMIT :topN
+            """, nativeQuery = true)
+    List<Object[]> findNearest(@Param("vectorLiteral") String vectorLiteral,
+                               @Param("topN") int topN);
+
+    /**
      * The same list, but only tags that beat every tag on every other dim.
      *
      * <p>The ingest-side answer to "does any tag cover this facet", and a

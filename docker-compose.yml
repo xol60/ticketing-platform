@@ -749,11 +749,11 @@ services:
       # service above for why. Point this at http://ollama:11434 when running
       # with the ollama-container profile.
       OLLAMA_BASE_URL:          ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      # Off: the models need about 6 GB of memory. The event labels that
-      # overture-mcp reads work without them. The chat agent then ignores what
-      # people write, and new events get no labels. OLLAMA_ENABLED=true turns
-      # them on.
-      OLLAMA_ENABLED:           ${OLLAMA_ENABLED:-false}
+      # Off: this model needs about 5 GB of memory. The event labels that
+      # overture-mcp uses need only the small embedding model below. The chat
+      # agent then ignores what people write, and new events get no labels.
+      # OLLAMA_LLM_ENABLED=true turns it on.
+      OLLAMA_LLM_ENABLED:       ${OLLAMA_LLM_ENABLED:-false}
       OLLAMA_LLM_MODEL:         ${OLLAMA_LLM_MODEL:-qwen3:8b}
       # Genre boost. Zero turns it off, which is how its gain was measured.
       AGENT_VALIDATION_GENREBONUS: ${AGENT_GENRE_BONUS:-0.15}

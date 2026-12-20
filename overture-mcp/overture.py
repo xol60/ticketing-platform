@@ -105,6 +105,14 @@ async def event_labels() -> dict[str, dict[str, list[str]]]:
     return await get("/api/agent/search/labels")
 
 
+async def nearest_labels(text: str) -> list[dict[str, Any]]:
+    """The labels closest in meaning to the text, found by comparing vectors.
+
+    There always are some, even if none of them fits.
+    """
+    return await get("/api/agent/search/labels/nearest", text=text)
+
+
 async def available_tickets(event_id: str) -> tuple[list[dict[str, Any]], int]:
     """Returns the tickets read, and how many are available in total."""
     tickets: list[dict[str, Any]] = []

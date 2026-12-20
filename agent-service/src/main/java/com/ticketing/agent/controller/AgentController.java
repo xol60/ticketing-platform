@@ -77,13 +77,18 @@ public class AgentController {
     /**
      * The approved tags of every event: event id → dim → slugs.
      *
-     * <p>Uses no model, so it works with {@code agent.ollama.enabled=false}.
-     * Public because the gateway opens everything that starts with
-     * {@code /api/agent/search}.
+     * <p>Uses no model. Public because the gateway opens everything that starts
+     * with {@code /api/agent/search}.
      */
     @GetMapping("/search/labels")
     public ApiResponse<Map<String, Map<String, List<String>>>> labels() {
         return ApiResponse.ok(eventLabels.byEvent());
+    }
+
+    /** The tags closest in meaning to a phrase. Uses only the embedding model. */
+    @GetMapping("/search/labels/nearest")
+    public ApiResponse<List<EventLabels.Candidate>> nearestLabels(@RequestParam String text) {
+        return ApiResponse.ok(eventLabels.nearest(text));
     }
 
     /**

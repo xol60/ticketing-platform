@@ -27,22 +27,6 @@ import overture
 from login import OvertureLogin
 
 Category = Literal["CONCERT", "SPORTS", "THEATER", "CONFERENCE"]
-# Labels from the tag table of agent-service. A label that a reviewer adds there
-# shows up in the results, but can be a filter only once it is listed here.
-Atmosphere = Literal[
-    "high-energy-crowd", "calm-and-unhurried", "caught-up-in-a-story", "focused-and-technical"
-]
-EventFormat = Literal[
-    "live-music-concert",
-    "orchestral-classical",
-    "staged-drama",
-    "team-sport-fixture",
-    "motorsport-race",
-    "combat-sport",
-    "conference-keynote",
-    "short-form-talks",
-]
-CrowdSize = Literal["stadium-crowd", "broadcast-audience"]
 Limit = Annotated[int, Field(ge=1, le=50)]
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 SPENDS_MONEY = ToolAnnotations(
@@ -91,9 +75,23 @@ class Event(BaseModel):
     category: str | None
     summary: str | None
     labels: dict[str, list[str]]
+    label_fit: Literal["exact", "closest"] | None  # what the model said when it asked
+
+
+class Label(BaseModel):
+    label: str
+    meaning: str
+    score: float  # how close the meanings are; 1 is the same
+
+
+class LabelList(BaseModel):
+    candidates: list[Label]
+    next_step: str
 
 
 class EventList(BaseModel):
+    # First on purpose: when it stood after the events, the model did not pass it on.
+    warning: str | None = None
     total_found: int
     events: list[Event]
     note: str | None = None
@@ -126,6 +124,13 @@ class Order(BaseModel):
     reason: str | None
     next_step: str
 
+
+WITHOUT_LABELS = "Call find_events without labels and choose from the summaries."
+CHOOSE_LABEL = (
+    "Choose by meaning, not by score. If a label says what the user asked for, pass it to "
+    "find_events with label_fit 'exact'. There are always candidates, so often none does: "
+    "then pass the closest one with label_fit 'closest', or no label, and tell the user."
+)
 
 NEXT_STEP = {
     "PENDING": "Still being processed. Call get_order in a few seconds. "
@@ -169,26 +174,61 @@ def buyer() -> Iterator[overture.Session | None]:
 
 
 @mcp.tool(annotations=READ_ONLY)
+async def find_labels(
+    wish: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=300,
+            description="One wish in the user's own words, such as 'lively' or 'for small "
+            "children'. Add nothing that the user did not say",
+        ),
+    ],
+) -> LabelList:
+    """Look up which event labels may match what the user describes.
+
+    Use it for what an event should be like: its mood, what happens there, the
+    crowd, who it is for, indoors or outdoors. Call it once per wish. Not for
+    names, cities, dates or prices.
+    """
+    try:
+        candidates = await overture.nearest_labels(wish)
+    except overture.OvertureError as error:
+        raise ToolError(
+            f"Overture cannot look up labels right now. {WITHOUT_LABELS}"
+        ) from error
+    return LabelList(
+        candidates=[
+            Label(
+                label=candidate["label"],
+                meaning=candidate["meaning"],
+                score=round(candidate["score"], 3),
+            )
+            for candidate in candidates
+        ],
+        next_step=CHOOSE_LABEL,
+    )
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def find_events(
     keyword: Annotated[
         str | None,
         Field(
             description="Event name, artist or venue. Compares spelling, not meaning, so "
-            "never put a mood or a kind of event here"
+            "for a mood or a kind of event use find_labels"
         ),
     ] = None,
     category: Category | None = None,
-    atmosphere: Annotated[
-        Atmosphere | None, Field(description="How it feels to be there")
+    labels: Annotated[
+        list[str] | None,
+        Field(max_length=3, description="From find_labels. An event must have all of them"),
     ] = None,
-    event_format: Annotated[
-        EventFormat | None, Field(description="What happens there; finer than category")
-    ] = None,
-    crowd: Annotated[
-        CrowdSize | None,
+    label_fit: Annotated[
+        Literal["exact", "closest"] | None,
         Field(
-            description="stadium-crowd: tens of thousands of people there. "
-            "broadcast-audience: millions watch from home. Small crowds have no label"
+            description="Required with labels. exact: the labels say what the user asked "
+            "for. closest: at least one does not, and is only the nearest there is"
         ),
     ] = None,
     city: str | None = None,
@@ -199,26 +239,32 @@ async def find_events(
     """Find events whose tickets are on sale now on Overture.
 
     All filters are optional and combine. With no filter, lists every event,
-    soonest first. Use the labels and summaries to suggest events that fit what
-    the user likes. Nothing here says whether an event suits one person or a
-    group: if asked, say that you are guessing. Does not return prices: call
-    get_event_tickets with an event_id.
+    soonest first. If the user describes what the event should be like, call
+    find_labels first. Does not return prices: call get_event_tickets with an
+    event_id.
     """
-    wanted = {"atmosphere": atmosphere, "format": event_format, "scale": crowd}
-    wanted = {kind: label for kind, label in wanted.items() if label}
+    if labels and not label_fit:
+        # Asking for the fit in the description alone did not work: the model used a
+        # label that was only close, and presented the events as a match.
+        raise ToolError("Say in label_fit whether the labels are 'exact' or only 'closest'.")
     by_keyword = bool(keyword and keyword.strip())
     with failures_shown_to_model():
         on_sale = await overture.events_on_sale()
         ranked_ids = await overture.search_event_ids(keyword) if by_keyword else []
     try:
-        labels = await overture.event_labels()
+        labels_of = await overture.event_labels()
     except overture.OvertureError as error:
-        if wanted:
+        if labels:
             raise ToolError(
-                "Overture cannot filter by atmosphere, event_format or crowd right now. "
-                "Call find_events again without them and choose from the summaries."
+                f"Overture cannot filter by labels right now. {WITHOUT_LABELS}"
             ) from error
-        labels = {}
+        labels_of = {}
+    kind_of = {
+        label: kind for own in labels_of.values() for kind in own for label in own[kind]
+    }
+    for label in labels or []:
+        if label not in kind_of:
+            raise ToolError(f"No event has the label {label!r}. Use a label from find_labels.")
 
     if by_keyword:
         by_id = {event["eventId"]: event for event in on_sale}
@@ -238,10 +284,11 @@ async def find_events(
             continue
         if date_to and day > date_to:
             continue
-        own = labels.get(event["eventId"], {})
-        if any(kind in own and label not in own[kind] for kind, label in wanted.items()):
+        own = labels_of.get(event["eventId"], {})
+        missing = [label for label in labels or [] if label not in own.get(kind_of[label], [])]
+        if any(kind_of[label] in own for label in missing):
             continue
-        if any(kind not in own for kind in wanted):
+        if missing:
             unlabelled += 1
             continue
         found.append(
@@ -255,20 +302,32 @@ async def find_events(
                 category=event["category"],
                 summary=event["shortDescription"],
                 labels=own,
+                label_fit=label_fit if labels else None,
             )
         )
 
-    note = None
+    warning = None
+    if labels and label_fit == "closest":
+        warning = (
+            "Start your answer by telling the user that Overture has no label for what they "
+            "asked, and that these events are your own suggestion. The closest label is "
+            f"{', '.join(labels)}."
+        )
+    notes = []
     cities = sorted({event["venueCity"] for event in on_sale if event["venueCity"]})
     if city and not any(plain(city) in plain(name) for name in cities):
-        note = f"No events in {city!r}. Cities with events on sale: {', '.join(cities)}"
-    elif unlabelled:
-        note = (
+        notes.append(f"No events in {city!r}. Cities with events on sale: {', '.join(cities)}.")
+    if unlabelled:
+        notes.append(
             f"{unlabelled} more events were left out because nobody has labelled them for "
-            "this yet. They may fit too: to see them, leave out atmosphere, event_format "
-            "and crowd."
+            "this yet. They may fit too: to see them, leave out labels."
         )
-    return EventList(total_found=len(found), events=found[:limit], note=note)
+    return EventList(
+        warning=warning,
+        total_found=len(found),
+        events=found[:limit],
+        note=" ".join(notes) or None,
+    )
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -456,9 +515,9 @@ def suggest_tickets() -> str:
 
 1. If I have not told you yet, ask me in one message what I enjoy, which city,
    which dates, and my budget per ticket. I may leave any of them open.
-2. Call find_events with the city and dates, and with atmosphere, event_format
-   or crowd if I described one. Read the summaries and choose at most three
-   events that fit what I enjoy.
+2. Call find_labels with what I enjoy, then find_events with the city, the
+   dates and the label that fits, if any does. Read the summaries and choose at
+   most three events.
 3. Call get_event_tickets for those events only, with my budget as max_price.
 4. For each event, give the date, the place, the cheapest price and one
    sentence on why it fits me. If nothing fits, say which limit to relax.

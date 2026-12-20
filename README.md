@@ -475,14 +475,15 @@ ollama pull qwen3:8b && ollama pull bge-m3
 docker compose --profile ollama-container up -d
 ```
 
-`docker-compose.yml` starts `agent-service` with the models **off**, because they need
-about 6 GB of memory. The agent then only serves the approved event labels
-(`GET /api/agent/search/labels`). Search and chat still answer, but without reading the
-message: everyone gets the same general shortlist. New events wait in Kafka. To use the
-agent or label new events, start it with the models on:
+`docker-compose.yml` starts `agent-service` with the **extraction model off**, because it
+needs about 5 GB of memory. The agent then only serves the approved event labels
+(`GET /api/agent/search/labels`, and `/labels/nearest?text=…` to find some by meaning),
+which needs at most the embedding model. Search and chat still answer, but without reading
+the message: everyone gets the same general shortlist. New events wait in Kafka. To use
+the agent or label new events, start it with that model on:
 
 ```bash
-OLLAMA_ENABLED=true docker compose up -d agent-service
+OLLAMA_LLM_ENABLED=true docker compose up -d agent-service
 ```
 
 ### Two flows
@@ -1052,15 +1053,16 @@ flowchart LR
     Nginx --> Gateway[API Gateway]
 ```
 
-It needs no Ollama. The [recommendation agent](#recommendation-agent) brings its own
-local model; here the model belongs to the user's AI app, and the server only offers it
-tools and facts.
+It brings no chat model. The [recommendation agent](#recommendation-agent) has its own
+local one; here the model belongs to the user's AI app, and the server only offers it
+tools and facts. Only the [search by vibe](#search-by-vibe) uses a small local model.
 
 ### What it offers
 
 | Kind | Name | What it does |
 | ---- | ---- | ------------ |
-| Tool | `find_events` | Events on sale now, filtered by keyword, category, city, dates and [labels](#search-by-atmosphere-format-and-crowd) |
+| Tool | `find_labels` | Labels that may match a mood or a kind of event, for `find_events` ([how](#search-by-vibe)) |
+| Tool | `find_events` | Events on sale now, filtered by keyword, category, city, dates and labels |
 | Tool | `get_event_tickets` | Available tickets of one event, cheapest first, with the current price |
 | Tool | `place_order` | Buys one ticket. **Charges at once** |
 | Tool | `get_order` | Status, price and next step of one of the user's own orders |
@@ -1070,24 +1072,39 @@ tools and facts.
 
 There is no tool to cancel or refund a paid ticket, because Overture has no API for it.
 
-### Search by atmosphere, format and crowd
+### Search by vibe
 
-The keyword search compares spelling, so a word like "lively" finds nothing useful. For a
-mood, the AI app's model picks one of the labels that a person has already approved for
-the recommendation agent, and the server filters by it:
+The keyword search compares spelling, so a word like "lively" finds nothing useful. For
+what an event should be *like*, vectors propose labels and the model chooses one:
 
 ```
 "something lively in Hanoi"
-   → the AI app's model: find_events(city="Hanoi", atmosphere="high-energy-crowd")
-   → overture-mcp: events on sale + GET /api/agent/search/labels
-   → events with that label, and how many have not been labelled yet
+   → find_labels(wish="lively")
+       agent-service: "lively" → bge-m3 → vector → the 5 nearest approved labels
+   → the AI app's model reads their definitions and picks high-energy-crowd, or none
+   → find_events(city="Hanoi", labels=["high-energy-crowd"], label_fit="exact")
 ```
 
-`agent-service` serves the labels from its database without calling a model. If it is
-off, `find_events` still works, but refuses the three label filters instead of ignoring
-them. New events get labels only after the agent has read them with its models on
-([Models](#models)) and a person has approved the result. No label says whether an event
-suits one person or a group.
+- **Why five and not the best one:** for a word or two, the nearest label is not always
+  the right one, and its score does not show that. On 38 short wishes in Vietnamese and
+  English, the right label came first 35 times, and was among the five every time.
+- **Why the model chooses instead of describing:** a longer description finds the label
+  more often, but only if it is accurate. A small model adds details ("a rock concert"),
+  and they move the search to another label. Choosing from a list leaves less to make up,
+  and the server refuses a label that does not exist.
+- **Candidates always exist**, even for "a romantic evening for two", which no label
+  covers. The model has to declare this with `label_fit="closest"`. The server then puts a
+  warning at the top of the result and marks every event. It can refuse a call without
+  `label_fit`, but it never sees the answer, so it cannot make the model pass the warning
+  on to the user.
+- **Events without a label** are left out, and counted in the answer.
+- **A new label works at once.** It gets its vector when a reviewer creates it, so nothing
+  changes in `overture-mcp`.
+
+This needs `agent-service` and Ollama with `bge-m3`, but not the large extraction model.
+Without them `find_events` still works, and the label tools say that they cannot be used.
+New events get labels only after the agent has read them ([Models](#models)) and a person
+has approved the result.
 
 ### Run it over stdio: one user, one app
 
@@ -1152,7 +1169,7 @@ the limit. Keep the AI app's own approval prompt on for `place_order` and
 ### Test and inspect
 
 ```bash
-# 48 tests through a real MCP client, against a fake Overture: no Docker needed
+# 53 tests through a real MCP client, against a fake Overture: no Docker needed
 uv run --directory overture-mcp python -m unittest
 
 # Print the raw JSON-RPC messages: what the server offers, or one tool call
