@@ -1,8 +1,9 @@
 """Login for the HTTP mode: each person uses their own Overture account.
 
 The AI app is sent to our login page and gets tokens made here. It never sees
-the password, nor the tokens that Overture gave us. Everything is in memory, so
-restarting the server logs everyone out.
+the password, nor the tokens that Overture gave us. Logins are kept in a LoginStore,
+which run_http puts on disk, so a restart does not end them. The login page and its
+one-time code live a few minutes at most, so they stay in memory.
 """
 
 import html
@@ -26,6 +27,7 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 import overture
+from store import LoginStore
 
 PAGE_SECONDS = 600  # how long the login page may stay open
 CODE_SECONDS = 60
@@ -65,11 +67,9 @@ class OvertureLogin(
 
     def __init__(self, server_url: str) -> None:
         self.server_url = server_url
-        self.apps: dict[str, OAuthClientInformationFull] = {}
+        self.store = LoginStore.in_memory()  # run_http replaces it with one on disk
         self.attempts: dict[str, LoginAttempt] = {}
         self.codes: dict[str, BuyerCode] = {}
-        self.refresh_tokens: dict[str, BuyerRefreshToken] = {}
-        self.access_tokens: dict[str, BuyerToken] = {}
 
     # Step 1: the app introduces itself.
 
@@ -80,10 +80,11 @@ class OvertureLogin(
                 raise RegistrationError(
                     "invalid_redirect_uri", "Only apps on this computer can log in."
                 )
-        self.apps[app.client_id] = app
+        self.store.put_app(app.client_id, app.model_dump(mode="json"))
 
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
-        return self.apps.get(client_id)
+        data = self.store.app(client_id)
+        return None if data is None else OAuthClientInformationFull.model_validate(data)
 
     # Step 2: the app opens the browser, and the person logs in on our page.
 
@@ -149,18 +150,22 @@ class OvertureLogin(
     # Step 4: the app sends the access token with every request.
 
     async def load_access_token(self, token: str) -> BuyerToken | None:
-        return self.access_tokens.get(token)
+        data = self.store.token("access", token)
+        return None if data is None else BuyerToken.model_validate(data | {"token": token})
 
     def forget(self, token: BuyerToken) -> None:
         """The app's next request gets a 401, which makes it ask for a new login."""
-        self.access_tokens.pop(token.token, None)
+        self.store.drop(token.token)
 
     # Step 5: the access token runs out, and the app asks for a new one.
 
     async def load_refresh_token(
         self, app: OAuthClientInformationFull, token: str
     ) -> BuyerRefreshToken | None:
-        return self.refresh_tokens.get(token)
+        data = self.store.token("refresh", token)
+        if data is None:
+            return None
+        return BuyerRefreshToken.model_validate(data | {"token": token})
 
     async def exchange_refresh_token(
         self, app: OAuthClientInformationFull, old: BuyerRefreshToken, scopes: list[str]
@@ -169,11 +174,14 @@ class OvertureLogin(
             session = await overture.renew(old.session)
         except overture.OvertureError as error:
             raise TokenError("invalid_grant", "Overture ended this login.") from error
-        self.refresh_tokens.pop(old.token, None)
-        return self.new_tokens(old.client_id, scopes, session)
+        return self.new_tokens(old.client_id, scopes, session, replacing=old.token)
 
     def new_tokens(
-        self, client_id: str, scopes: list[str], session: overture.Session
+        self,
+        client_id: str,
+        scopes: list[str],
+        session: overture.Session,
+        replacing: str | None = None,
     ) -> OAuthToken:
         self.forget_expired()
         shared: dict[str, Any] = {
@@ -192,8 +200,12 @@ class OvertureLogin(
             expires_at=int(time.time()) + REFRESH_SECONDS,
             **shared,
         )
-        self.access_tokens[access.token] = access
-        self.refresh_tokens[refresh.token] = refresh
+        rows = [
+            (kind, token.token, token.expires_at, data)
+            for kind, token in (("access", access), ("refresh", refresh))
+            for data in [token.model_dump(mode="json", exclude={"token"})]
+        ]
+        self.store.save(rows, replacing=replacing)
         return OAuthToken(
             access_token=access.token,
             refresh_token=refresh.token,
@@ -202,9 +214,10 @@ class OvertureLogin(
 
     def forget_expired(self) -> None:
         now = time.time()
-        for store in (self.attempts, self.codes, self.refresh_tokens, self.access_tokens):
+        for store in (self.attempts, self.codes):
             for key in [key for key, entry in store.items() if entry.expires_at < now]:
                 del store[key]
+        self.store.forget_expired(now)
 
 
 def show_form(attempt_id: str, attempt: LoginAttempt, problem: str = "") -> HTMLResponse:

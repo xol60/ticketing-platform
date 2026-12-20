@@ -10,11 +10,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import asynccontextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +30,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 import overture
 import server
+from store import LoginStore
 
 logging.disable(logging.CRITICAL)
 
@@ -584,12 +587,21 @@ class HttpTest(ToolTest):
     def setUp(self):
         super().setUp()
         with socket.create_server(("127.0.0.1", 0)) as free:
-            port = free.getsockname()[1]
-        self.server = f"http://127.0.0.1:{port}"
+            self.port = free.getsockname()[1]
+        self.server = f"http://127.0.0.1:{self.port}"
+        self.logins = Path(tempfile.mkdtemp()) / "logins.db"
+        self.addCleanup(shutil.rmtree, self.logins.parent)
+        self.start_server()
+
+    def launch(self):
         process = subprocess.Popen(
             [sys.executable, server.__file__, "--http"],
             env=os.environ
-            | {"OVERTURE_MCP_PORT": str(port), "OVERTURE_URL": overture.BASE_URL},
+            | {
+                "OVERTURE_MCP_PORT": str(self.port),
+                "OVERTURE_URL": overture.BASE_URL,
+                "OVERTURE_MCP_LOGINS": str(self.logins),
+            },
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -597,8 +609,16 @@ class HttpTest(ToolTest):
         self.addCleanup(process.stderr.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.terminate)
-        started = any("running on" in line for line in process.stderr)
+        return process
+
+    def start_server(self):
+        self.process = self.launch()
+        started = any("running on" in line for line in self.process.stderr)
         self.assertTrue(started, "the server stopped before it was ready")
+
+    def stop_server(self):
+        self.process.terminate()
+        self.process.wait()
 
     # The login, one step at a time, the way an app and a browser do it.
 
@@ -764,6 +784,51 @@ class HttpTest(ToolTest):
         grant["refresh_token"] = second["refresh_token"]
         self.assertEqual(self.get_tokens(app, **grant).json()["error"], "invalid_grant")
 
+    # Logins kept on disk.
+
+    def renew(self, app, tokens):
+        grant = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]}
+        return self.get_tokens(app, **grant)
+
+    def test_a_restart_keeps_the_login(self):
+        app, tokens = self.log_in()
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.status_with(tokens["access_token"]), 400)
+        renewed = self.renew(app, tokens)
+        self.assertEqual(renewed.status_code, 200, renewed.text)
+        self.assertEqual(self.status_with(renewed.json()["access_token"]), 400)
+        self.assertEqual(self.renew(app, tokens).status_code, 400)  # used once, also on disk
+
+    def test_the_files_hold_no_token_that_works(self):
+        _, tokens = self.log_in()
+        files = list(self.logins.parent.iterdir())
+        self.assertEqual({path.name for path in files}, {"logins.db", "logins.key"})
+        saved = b"".join(path.read_bytes() for path in files)
+        # Ours, then the ones the fake Overture gave for the first login.
+        for secret in (tokens["access_token"], tokens["refresh_token"], "token-1", "refresh-1"):
+            self.assertNotIn(secret.encode(), saved)
+        for path in files:
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
+
+    def test_without_the_key_everyone_logs_in_again(self):
+        app, tokens = self.log_in()
+        self.stop_server()
+        self.logins.with_suffix(".key").unlink()
+        self.start_server()
+        self.assertEqual(self.status_with(tokens["access_token"]), 401)
+        self.assertIn(self.renew(app, tokens).status_code, (400, 401))
+        _, again = self.log_in()
+        self.assertEqual(self.status_with(again["access_token"]), 400)
+
+    def test_does_not_start_with_a_broken_key(self):
+        self.stop_server()
+        self.logins.with_suffix(".key").write_text("not a key")
+        process = self.launch()
+        # A time limit, because a server that starts anyway would wait here for ever.
+        self.assertNotEqual(process.wait(timeout=10), 0)
+        self.assertIn("does not hold a key", process.stderr.read())
+
     def test_token_ends_before_the_one_from_overture(self):
         self.fake.login_seconds = 20
         _, tokens = self.log_in()
@@ -785,6 +850,33 @@ class HttpTest(ToolTest):
             with self.subTest(header):
                 status = self.status_with(tokens["access_token"], **header)
                 self.assertIn(status, (403, 421))
+
+
+class LoginStoreTest(unittest.TestCase):
+    def new_store(self):
+        store = LoginStore.in_memory()
+        self.addCleanup(store.close)
+        return store
+
+    def test_forgets_what_has_expired(self):
+        store = self.new_store()
+        now = time.time()
+        store.save([
+            ("access", "old", now - 1, {"a": 1}),
+            ("access", "new", now + 60, {"b": 2}),
+        ])
+        store.forget_expired()
+        self.assertIsNone(store.token("access", "old"))
+        self.assertEqual(store.token("access", "new"), {"b": 2})
+
+    def test_an_access_token_is_no_refresh_token(self):
+        store = self.new_store()
+        store.save([("access", "abc", time.time() + 60, {})])
+        self.assertIsNone(store.token("refresh", "abc"))
+
+
+def tearDownModule():
+    server.login.store.close()  # the one made when server.py was imported
 
 
 if __name__ == "__main__":

@@ -1,12 +1,8 @@
 {
   "mcpServers": {
     "overture": {
-      "type": "stdio",
-      "command": "uv",
-      "args": ["run", "--directory", "overture-mcp", "server.py"],
-      "env": {
-        "OVERTURE_URL": "http://localhost"
-      }
+      "type": "http",
+      "url": "http://127.0.0.1:8000/mcp"
     }
   }
 }

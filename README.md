@@ -1106,32 +1106,20 @@ Without them `find_events` still works, and the label tools say that they cannot
 New events get labels only after the agent has read them ([Models](#models)) and a person
 has approved the result.
 
-### Run it over stdio: one user, one app
+### Run it over HTTP: each person logs in
 
 Needs [`uv`](https://docs.astral.sh/uv/), which installs Python 3.13 and the
 dependencies on first run, and Overture running on `http://localhost`
-(`OVERTURE_URL` changes that).
-
-[`.mcp.json`](.mcp.json) already registers the server, so Claude Code opened in the
-repository root offers to start it. The order tools buy with the account in
-`overture-mcp/.env`, which git ignores; without that file only those tools stop working:
-
-```bash
-OVERTURE_USER=<username or email>
-OVERTURE_PASSWORD=<password>
-```
-
-### Run it over HTTP: each person logs in
+(`OVERTURE_URL` changes that). Start the server before Claude Code, and keep it running:
 
 ```bash
 uv run --directory overture-mcp server.py --http
-claude mcp add --transport http overture-http http://127.0.0.1:8000/mcp
 ```
 
-The first command keeps running, so use a second terminal for the next one. Then, in
-Claude Code, open `/mcp`, choose `overture-http` and authenticate. Use `127.0.0.1`, not
+[`.mcp.json`](.mcp.json) registers it as `overture` at `http://127.0.0.1:8000/mcp`. In
+Claude Code, open `/mcp`, choose `overture` and authenticate. Use `127.0.0.1`, not
 `localhost`: the app checks that the address is the one the server announces.
-`OVERTURE_MCP_PORT` changes the port.
+`OVERTURE_MCP_PORT` changes the port; change the address in `.mcp.json` with it.
 
 ```
 AI app ── request without a token ──► overture-mcp ── 401, "log in here"
@@ -1141,8 +1129,45 @@ AI app ◄─ one-time code, exchanged for a token made by overture-mcp
 AI app ── request with that token ──► overture-mcp ── the user's own Overture token ──► Overture
 ```
 
-The AI app never sees the password or the Overture token. Logins are kept in memory,
-so restarting the server logs everyone out.
+The AI app never sees the password or the Overture token.
+
+Logins survive a restart. They are kept in `overture-mcp/logins.db`, which only your user
+can read and git ignores:
+
+| What | Stored as | Why |
+|---|---|---|
+| Our access and refresh tokens | SHA-256 only | We only compare them, so the file cannot be used to log in |
+| The Overture tokens behind them | Encrypted (Fernet), key in `logins.key` | We send them to Overture again, so they cannot be hashed |
+| The login page and its one-time code | Memory only | They live 60 to 600 seconds |
+
+The key sits on the same disk, so this protects the file on its own, in a backup for
+example, not against someone who can read all your files. Delete both files, or lose the
+key, and everyone logs in again. A renewed Overture token is written before the app
+hears of it, because Overture accepts each refresh token once. MCP sessions stay in the
+SDK's memory, so after a restart the app has to start a new one: reconnect in `/mcp` if
+it does not. `OVERTURE_MCP_LOGINS` moves the file.
+
+### Run it over stdio: one user, one app
+
+The server can also be started by the AI app itself, for one person. The tests and
+`peek.py` do that. To use it from Claude Code, put this entry in `.mcp.json` instead:
+
+```json
+"overture": {
+  "type": "stdio",
+  "command": "uv",
+  "args": ["run", "--directory", "overture-mcp", "server.py"],
+  "env": {"OVERTURE_URL": "http://localhost"}
+}
+```
+
+The order tools then buy with the account in `overture-mcp/.env`, which git ignores, and
+which the HTTP mode never reads. Without that file only those tools stop working:
+
+```bash
+OVERTURE_USER=<username or email>
+OVERTURE_PASSWORD=<password>
+```
 
 ### What protects the buyer
 
@@ -1169,7 +1194,7 @@ the limit. Keep the AI app's own approval prompt on for `place_order` and
 ### Test and inspect
 
 ```bash
-# 53 tests through a real MCP client, against a fake Overture: no Docker needed
+# 59 tests through a real MCP client, against a fake Overture: no Docker needed
 uv run --directory overture-mcp python -m unittest
 
 # Print the raw JSON-RPC messages: what the server offers, or one tool call

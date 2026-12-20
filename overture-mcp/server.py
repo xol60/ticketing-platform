@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 import overture
 from login import OvertureLogin
+from store import LoginStore
 
 Category = Literal["CONCERT", "SPORTS", "THEATER", "CONFERENCE"]
 Limit = Annotated[int, Field(ge=1, le=50)]
@@ -37,6 +38,8 @@ ORDER_WAIT_SECONDS = 15
 POLL_SECONDS = 0.5
 MAX_ORDERS_PER_HOUR = 5  # per buyer
 HTTP_PORT = int(os.environ.get("OVERTURE_MCP_PORT", "8000"))
+# HTTP mode only. Its key goes next to it, as logins.key. Git ignores both.
+LOGINS = Path(os.environ.get("OVERTURE_MCP_LOGINS", Path(__file__).with_name("logins.db")))
 # Its numbers come from PricingService, SagaOrchestrator and ReservationService.
 BUYING_GUIDE = Path(__file__).with_name("buying_guide.txt")
 
@@ -529,6 +532,8 @@ Use only facts the tools returned. Do not order anything. Answer in my language.
 def run_http() -> None:
     global over_http
     over_http = True
+    login.store.close()  # the empty one in memory
+    login.store = LoginStore.on_disk(LOGINS)
     # Only this computer can connect to 127.0.0.1. The SDK then also refuses requests
     # from web pages: a Host or Origin header that is not localhost.
     mcp.run(transport="streamable-http", host="127.0.0.1", port=HTTP_PORT)
