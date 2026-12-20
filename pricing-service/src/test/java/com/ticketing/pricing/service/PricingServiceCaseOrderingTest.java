@@ -5,6 +5,7 @@ import com.ticketing.common.events.PriceLockCommand;
 import com.ticketing.common.events.PricingFailedEvent;
 import com.ticketing.common.events.PricingLockedEvent;
 import com.ticketing.common.exception.ErrorCode;
+import com.ticketing.pricing.client.TicketSummary;
 import com.ticketing.pricing.client.TicketValidationClient;
 import com.ticketing.pricing.domain.model.EventPriceRule;
 import com.ticketing.pricing.domain.repository.EventPriceRuleRepository;
@@ -16,6 +17,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -194,6 +197,71 @@ class PricingServiceCaseOrderingTest {
 
             verify(publisher, never()).publishPricingLocked(any(PricingLockedEvent.class));
             verify(publisher, never()).publishPriceChanged(any(PriceChangedEvent.class));
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // No price rule — the event sells at face price, the price its page shows
+    // ─────────────────────────────────────────────────────────────────────────
+
+    @Nested
+    @DisplayName("Event without a price rule")
+    class NoPriceRule {
+
+        @BeforeEach
+        void noRule() {
+            when(repository.findByEventId(EVENT_ID)).thenReturn(Optional.empty());
+        }
+
+        @Test
+        @DisplayName("sells at face price")
+        void sells_at_face_price() {
+            pricingService.lockPrice(cmd(FACE_PRICE));
+
+            assertLockedAtFacePrice();
+        }
+
+        @ParameterizedTest
+        @ValueSource(strings = {"1.00", "99.99", "120.00"})
+        @DisplayName("any other price is refused, not replaced by the face price")
+        void any_other_price_is_refused(String userPrice) {
+            pricingService.lockPrice(cmd(new BigDecimal(userPrice)));
+
+            ArgumentCaptor<PricingFailedEvent> evt = ArgumentCaptor.forClass(PricingFailedEvent.class);
+            verify(publisher).publishPricingFailed(evt.capture());
+            assertThat(evt.getValue().getReason()).isEqualTo(ErrorCode.INVALID_PRICE.name());
+            verify(publisher, never()).publishPricingLocked(any());
+        }
+
+        @Test
+        @DisplayName("a confirmed re-lock also uses the face price")
+        void confirmed_lock_uses_face_price() {
+            pricingService.lockPrice(new PriceLockCommand(
+                    TRACE_ID, SAGA_ID, TICKET_ID, ORDER_ID, EVENT_ID,
+                    new BigDecimal("120.00"), FACE_PRICE, Instant.now(), true));
+
+            assertLockedAtFacePrice();
+        }
+
+        @Test
+        @DisplayName("the ticket's price can be read and is the face price")
+        void effective_price_is_the_face_price() {
+            TicketSummary ticket = new TicketSummary();
+            ticket.setEventId(EVENT_ID);
+            ticket.setFacePrice(FACE_PRICE);
+            when(ticketValidationClient.getTicketSummary(TICKET_ID)).thenReturn(ticket);
+
+            var price = pricingService.getEffectivePrice(TICKET_ID);
+
+            assertThat(price.getEffectivePrice()).isEqualByComparingTo(FACE_PRICE);
+            assertThat(price.getSurgeMultiplier()).isEqualByComparingTo(BigDecimal.ONE);
+        }
+
+        private void assertLockedAtFacePrice() {
+            ArgumentCaptor<PricingLockedEvent> evt = ArgumentCaptor.forClass(PricingLockedEvent.class);
+            verify(publisher).publishPricingLocked(evt.capture());
+            assertThat(evt.getValue().getLockedPrice()).isEqualByComparingTo(FACE_PRICE);
+            verify(publisher, never()).publishPricingFailed(any());
         }
     }
 }

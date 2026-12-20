@@ -65,7 +65,8 @@ export default function () {
     }), { headers: AS_ADMIN, timeout: '120s' }), 201, `create section ${section}`);
   }
 
-  // 4. The price rule. Without one every saga fails with NO_PRICE_RULE.
+  // 4. The price rule. Without one the event sells at face price and
+  //    its price never moves with demand.
   expect(http.post(`${PRICING}/api/pricing/rules`, JSON.stringify({
     eventId, eventName: name, maxSurge: 1.0, totalTickets: SECTIONS * SEATS, eventDate,
   }), { headers: AS_ADMIN }), 200, 'create price rule');

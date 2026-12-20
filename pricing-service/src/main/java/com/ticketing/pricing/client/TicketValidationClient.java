@@ -65,10 +65,11 @@ public class TicketValidationClient {
     @Cacheable(value = CacheConfig.FACE_PRICE_CACHE, key = "#ticketId", sync = true)
     public TicketSummary getTicketSummary(String ticketId) {
         try {
-            TicketSummary summary = ticketService.call(rc -> rc.get()
+            TicketResponse response = ticketService.call(rc -> rc.get()
                     .uri("/api/tickets/{ticketId}", ticketId)
                     .retrieve()
-                    .body(TicketSummary.class));
+                    .body(TicketResponse.class));
+            TicketSummary summary = response != null ? response.data() : null;
             if (summary == null || summary.getFacePrice() == null) {
                 throw new IllegalStateException("Invalid response from ticket-service for ticketId=" + ticketId);
             }
@@ -138,6 +139,10 @@ public class TicketValidationClient {
         }
         return counts;
     }
+
+    /** Public endpoints of ticket-service wrap their payload: {@code {"success":…,"data":{…}}}. */
+    @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)
+    private record TicketResponse(TicketSummary data) { }
 
     /** Minimal projection of the event-status payload — only the owner matters here. */
     @com.fasterxml.jackson.annotation.JsonIgnoreProperties(ignoreUnknown = true)

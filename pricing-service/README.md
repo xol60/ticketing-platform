@@ -122,7 +122,7 @@ saga → pricing.lock.cmd { orderId, ticketId, eventId, userPrice, facePrice, or
 
 | Scenario                              | Behaviour                                                   |
 | ------------------------------------- | ----------------------------------------------------------- |
-| No price rule for event               | Publish `pricing.failed` with reason `NO_PRICE_RULE`        |
+| No price rule for event               | Sell at face price (multiplier 1); any other `userPrice` fails with `INVALID_PRICE` |
 | Claimed multiplier never existed      | Publish `pricing.failed` with reason `INVALID_PRICE` (Case A) |
 | Price changed since order was created | Publish `pricing.price.changed` with new price (Case C)     |
 | `orderCreatedAt` is null              | Failsafe — use current multiplier (logs warning)            |

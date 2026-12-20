@@ -59,7 +59,7 @@ public class RateLimitFilter implements GlobalFilter, Ordered {
                 ? ip + ":" + userId
                 : ip;
 
-        return rateLimiter.isAllowed(windowKey, path)
+        return rateLimiter.isAllowed(windowKey, RoutedPath.of(exchange.getRequest()))
                 .flatMap(allowed -> {
                     if (allowed) {
                         return chain.filter(exchange);

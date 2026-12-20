@@ -140,8 +140,13 @@ pricing.failed → compensateSaga()
 ```
 pricing.price.changed → saga → AWAITING_PRICE_CONFIRMATION
                               ├─ user confirms → pricing.lock.cmd (confirmed=true) → resume
-                              └─ user cancels OR 30s SagaWatchdog timeout → compensateSaga()
+                              └─ user cancels OR no answer for 30s (watchdog)
+                                   → ticket.cmd Release, order.cancelled
 ```
+
+The watchdog runs every 60s, so an unanswered order is cancelled 30s to 90s after
+the price change. It reads the saga again just before cancelling: an answer that
+arrived since the scan wins.
 
 ### Payment fails after retries (DLQ)
 
@@ -185,9 +190,11 @@ a no-op in ticket-service.
 watchdogScanForStuckSagas @Scheduled (60s)
   └─ SELECT * FROM saga_states
      WHERE status NOT IN ('COMPLETED','FAILED','CANCELLED')
-       AND updated_at < now() - INTERVAL '5 minutes'
+       AND updated_at < now() - INTERVAL '30 seconds'
      /* uses partial index idx_saga_states_active_stale */
-  └─ status := COMPENSATING, then compensateSaga(reason='SAGA_STUCK')
+  └─ AWAITING_PRICE_CONFIRMATION → cancelled (see "Price changed" above)
+  └─ any other status: skipped until idle for 5 minutes, then
+     status := COMPENSATING, then compensateSaga(reason='SAGA_STUCK')
        was PRICING_LOCKED  → payment.cmd Cancel (refunded if it charged)
        was PAYMENT_CHARGED → payment.cmd Cancel with the reference (refund)
 ```

@@ -6,10 +6,13 @@ import com.ticketing.gateway.config.GatewayProperties;
 import com.ticketing.gateway.security.TokenIdentity;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.cloud.gateway.config.GlobalCorsProperties;
 import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.http.HttpCookie;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.server.reactive.ServerHttpRequest;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -17,6 +20,7 @@ import org.springframework.mock.web.server.MockServerWebExchange;
 import org.springframework.web.cors.CorsConfiguration;
 import reactor.core.publisher.Mono;
 
+import java.net.URI;
 import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -49,6 +53,15 @@ class AuthFilterTest {
         when(tokenCache.resolve(anyString())).thenReturn(Mono.empty());
         when(tokenCache.resolve("good-token")).thenReturn(Mono.just(
                 new TokenIdentity("user-1", "USER", null, Instant.now().plusSeconds(600), 0L)));
+        when(tokenCache.resolve("admin-token")).thenReturn(Mono.just(
+                new TokenIdentity("boss", "ADMIN", null, Instant.now().plusSeconds(600), 0L)));
+    }
+
+    /** Sends the path exactly as written: get(String) would encode its % signs. */
+    private MockServerWebExchange run(HttpMethod method, String rawPath, String token) {
+        return run(MockServerHttpRequest.method(method, URI.create(rawPath))
+                .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                .build());
     }
 
     private MockServerWebExchange run(MockServerHttpRequest request) {
@@ -170,5 +183,44 @@ class AuthFilterTest {
                 .contains("refresh_token=raw")
                 .doesNotContain(ACCESS);
         verify(tokenCache, never()).resolve(anyString());
+    }
+
+    /** The router decodes each segment and ignores ";...", so all of these reach an admin page. */
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "/api/admin/orders", "/api/%61dmin/orders", "/%61pi/admin/orders",
+            "/api/admin;x/orders", "/api;x/%61dmin;y=1/orders"})
+    void adminPagesNeedTheAdminRoleHoweverThePathIsWritten(String rawPath) {
+        MockServerWebExchange refused = run(HttpMethod.GET, rawPath, "good-token");
+        assertThat(refused.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(forwarded.get()).isNull();
+
+        run(HttpMethod.GET, rawPath, "admin-token");
+        assertThat(forwarded.get()).isNotNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/api/tickets/events", "/api/%74ickets/events", "/api/pricing;x/rules"})
+    void aBuyerCannotChangeEventsOrPricesHoweverThePathIsWritten(String rawPath) {
+        MockServerWebExchange refused = run(HttpMethod.POST, rawPath, "good-token");
+        assertThat(refused.getResponse().getStatusCode()).isEqualTo(HttpStatus.FORBIDDEN);
+        assertThat(forwarded.get()).isNull();
+    }
+
+    /** Otherwise the token would stay usable in the gateway's cache after the logout. */
+    @ParameterizedTest
+    @ValueSource(strings = {"/api/auth/logout", "/api/auth/logou%74"})
+    void logoutForgetsTheTokenHoweverThePathIsWritten(String rawPath) {
+        when(tokenCache.revoke("good-token")).thenReturn(Mono.empty());
+
+        run(HttpMethod.POST, rawPath, "good-token");
+
+        verify(tokenCache).revoke("good-token");
+    }
+
+    @Test
+    void theServiceGetsThePathAsTheCallerWroteIt() {
+        run(HttpMethod.GET, "/api/orders/a%20b", "good-token");
+        assertThat(forwarded.get().getPath().value()).isEqualTo("/api/orders/a%20b");
     }
 }

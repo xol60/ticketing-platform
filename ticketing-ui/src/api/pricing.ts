@@ -1,6 +1,6 @@
 import type { AxiosResponse } from 'axios';
 import api from './client';
-import type { PriceRule, ApiResponse } from '../types';
+import type { PriceRule, TicketPrice, ApiResponse } from '../types';
 
 export const pricingApi = {
   getRule: (eventId: string) =>
@@ -12,6 +12,7 @@ export const pricingApi = {
   updateRule: (eventId: string, body: Partial<{ maxSurge: number; surgeMultiplier: number }>) =>
     api.put<ApiResponse<PriceRule>>(`/api/pricing/rules/${eventId}`, body).then((r: AxiosResponse<ApiResponse<PriceRule>>) => r.data.data),
 
+  // Not wrapped in ApiResponse: pricing-service answers with the price itself.
   getTicketPrice: (ticketId: string) =>
-    api.get<ApiResponse<{ price: number }>>(`/api/pricing/tickets/${ticketId}/price`).then((r: AxiosResponse<ApiResponse<{ price: number }>>) => r.data.data),
+    api.get<TicketPrice>(`/api/pricing/tickets/${ticketId}/price`).then((r: AxiosResponse<TicketPrice>) => r.data),
 };

@@ -1,0 +1,9 @@
+[project]
+name = "overture-mcp"
+version = "0.1.0"
+description = "MCP server for looking up Overture events and tickets"
+requires-python = ">=3.13"
+dependencies = [
+    "httpx2==2.18.1",
+    "mcp==2.4.0",
+]

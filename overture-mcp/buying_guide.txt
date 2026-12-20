@@ -1,0 +1,21 @@
+Buying tickets on Overture
+
+Price
+- The current price rises as an event sells out, up to 1.5 times the original
+  price unless the organiser set another limit. It can rise again in the last
+  24 hours before the event.
+
+Ordering
+- Placing an order charges the buyer at once. There is no free hold.
+- If the price changed since the buyer saw it, the order pauses and nothing is
+  charged. The buyer must accept the new price within about 30 seconds, or the
+  order is cancelled.
+- An order at a price that Overture did not offer recently is cancelled at once.
+
+Cancelling
+- An order can be cancelled only while it waits for that answer. Overture has
+  no way to cancel or refund a paid ticket yet.
+
+Waiting list
+- A buyer can queue for a ticket that someone else is buying. If it becomes
+  free, the first in the queue has 10 minutes to order it.

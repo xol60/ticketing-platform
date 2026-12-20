@@ -169,6 +169,14 @@ export interface PriceRule {
   eventDate?: string;
 }
 
+export interface TicketPrice {
+  ticketId: string;
+  eventId: string;
+  facePrice: number;
+  surgeMultiplier: number;
+  effectivePrice: number;
+}
+
 // ─── Reservations ────────────────────────────────────────────────────────────
 export type ReservationStatus = 'QUEUED' | 'PROMOTED' | 'EXPIRED' | 'CANCELLED';
 

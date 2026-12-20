@@ -48,7 +48,7 @@ public class CircuitBreakerFilter implements GlobalFilter, Ordered {
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         String path    = exchange.getRequest().getPath().value();
         String traceId = (String) exchange.getAttributes().get(TraceIdFilter.TRACE_ID_ATTR);
-        CircuitBreaker cb = cbManager.getForPath(path);
+        CircuitBreaker cb = cbManager.getForPath(RoutedPath.of(exchange.getRequest()));
 
         return chain.filter(exchange)
                 .transformDeferred(CircuitBreakerOperator.of(cb))

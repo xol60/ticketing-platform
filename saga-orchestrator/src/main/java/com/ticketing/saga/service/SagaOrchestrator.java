@@ -473,8 +473,8 @@ public class SagaOrchestrator {
         Instant stuckThreshold       = now.minus(STUCK_THRESHOLD);
         Instant priceConfirmThreshold = now.minus(PRICE_CONFIRM_TIMEOUT);
 
-        // Use the shorter of the two thresholds so both saga types are captured
-        // in a single DB query.  The per-saga status check below separates them.
+        // Scan with the shorter timeout (30 s), so that one DB query returns both
+        // kinds of saga.  The per-saga status check below separates them.
         //
         // Previously: scanActiveSagas() loaded ALL active sagas, deserialised every
         // JSON blob in Java, then filtered by lastUpdatedAt → O(N) per tick.
@@ -482,10 +482,7 @@ public class SagaOrchestrator {
         // Now: Postgres applies the updated_at filter via idx_saga_states_active_stale
         // (partial index on active rows).  Only genuinely idle sagas are returned;
         // under normal load the result set is empty and the query is essentially free.
-        Instant earlierThreshold = priceConfirmThreshold.isBefore(stuckThreshold)
-                ? priceConfirmThreshold : stuckThreshold;
-
-        List<SagaState> staleSagas = stateStore.scanStaleSagas(earlierThreshold);
+        List<SagaState> staleSagas = stateStore.scanStaleSagas(priceConfirmThreshold);
         int stuckCount = 0;
 
         for (SagaState state : staleSagas) {
@@ -495,9 +492,13 @@ public class SagaOrchestrator {
             // AWAITING_PRICE_CONFIRMATION uses the shorter price-confirm timeout.
             // All other active statuses use the general stuck-saga threshold.
             if (state.getStatus() == SagaStatus.AWAITING_PRICE_CONFIRMATION) {
-                if (!lastUpdated.isBefore(priceConfirmThreshold)) continue; // not yet expired
-                log.warn("Watchdog: price confirm timed out for sagaId={}", state.getSagaId());
                 try {
+                    // The user may have answered since the scan: read the saga again.
+                    // Every step sets lastUpdatedAt, so a recent one means it moved on.
+                    SagaState current = stateStore.load(state.getSagaId());
+                    if (current == null || !current.getLastUpdatedAt().isBefore(priceConfirmThreshold)) continue;
+                    state = current;
+                    log.warn("Watchdog: price confirm timed out for sagaId={}", state.getSagaId());
                     publisher.sendTicketReleaseCommand(
                             state.getSagaId(), state.getSagaId(),
                             state.getTicketId(), state.getOrderId(),

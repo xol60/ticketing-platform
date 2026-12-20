@@ -14,6 +14,7 @@ import org.springframework.web.bind.annotation.*;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
+import java.util.NoSuchElementException;
 
 @Slf4j
 @RestController
@@ -33,16 +34,29 @@ public class OrderController {
         return ApiResponse.ok(orderService.createOrder(userId, traceId, request), traceId);
     }
 
+    /**
+     * The caller's own order. Someone else's gets the same 404 as one that does
+     * not exist, so the answer does not reveal which order ids are real.
+     *
+     * <p>The check is here and not in {@link OrderService#getOrder}: that method
+     * is cached by order id, and on a cache hit its body does not run.
+     */
     @GetMapping("/{id}")
     public ApiResponse<OrderResponse> getOrder(
             @PathVariable String id,
+            @RequestHeader("X-User-Id") String userId,
             @RequestHeader(value = "X-Trace-Id", required = false) String traceId) {
-        return ApiResponse.ok(orderService.getOrder(id), traceId);
+        OrderResponse order = orderService.getOrder(id);
+        if (!order.getUserId().equals(userId)) {
+            throw new NoSuchElementException("Order not found: " + id);
+        }
+        return ApiResponse.ok(order, traceId);
     }
 
+    /** The caller's own orders. The user comes from the gateway, never from the URL. */
     @GetMapping
-    public ApiResponse<List<OrderResponse>> getOrdersByUser(
-            @RequestParam String userId,
+    public ApiResponse<List<OrderResponse>> getMyOrders(
+            @RequestHeader("X-User-Id") String userId,
             @RequestHeader(value = "X-Trace-Id", required = false) String traceId) {
         return ApiResponse.ok(orderService.getOrdersByUser(userId), traceId);
     }

@@ -55,8 +55,8 @@ Before persisting a new order, `EventValidationClient` makes a synchronous HTTP 
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | `POST` | `/api/orders` | Yes | Create order for a ticket |
-| `GET` | `/api/orders/{id}` | Yes | Get order by ID |
-| `GET` | `/api/orders/me` | Yes | All orders for the authenticated user |
+| `GET` | `/api/orders/{id}` | Yes | One of your own orders; 404 for anyone else's |
+| `GET` | `/api/orders` | Yes | All orders for the authenticated user |
 
 ### Request body — create order
 

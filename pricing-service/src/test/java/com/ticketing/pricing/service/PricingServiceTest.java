@@ -249,28 +249,6 @@ class PricingServiceTest {
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // No price rule found
-    // ─────────────────────────────────────────────────────────────────────────
-
-    @Nested
-    @DisplayName("No price rule")
-    class NoPriceRule {
-
-        @Test
-        @DisplayName("publishes PricingFailedEvent with NO_PRICE_RULE reason")
-        void no_rule_publishes_failed() {
-            PriceLockCommand cmd = buildCmd(new BigDecimal("99.00"), false);
-            when(ruleRepository.findByEventId(EVENT_ID)).thenReturn(Optional.empty());
-
-            pricingService.lockPrice(cmd);
-
-            ArgumentCaptor<PricingFailedEvent> captor = ArgumentCaptor.forClass(PricingFailedEvent.class);
-            verify(publisher).publishPricingFailed(captor.capture());
-            assertThat(captor.getValue().getReason()).isEqualTo("NO_PRICE_RULE");
-        }
-    }
-
-    // ─────────────────────────────────────────────────────────────────────────
     // Helpers
     // ─────────────────────────────────────────────────────────────────────────
 

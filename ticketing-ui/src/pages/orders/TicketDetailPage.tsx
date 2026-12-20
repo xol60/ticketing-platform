@@ -66,9 +66,9 @@ export function TicketDetailPage() {
     </div>
   );
 
-  const currentPrice = priceData?.price ?? ticket.facePrice;
-  const hasSurge = priceData?.price != null && priceData.price > ticket.facePrice;
-  const surgePercent = hasSurge ? Math.round(((priceData!.price - ticket.facePrice) / ticket.facePrice) * 100) : 0;
+  const currentPrice = priceData?.effectivePrice ?? ticket.facePrice;
+  const hasSurge = currentPrice > ticket.facePrice;
+  const surgePercent = hasSurge ? Math.round(((currentPrice - ticket.facePrice) / ticket.facePrice) * 100) : 0;
   const isAvailable = ticket.status === 'AVAILABLE';
 
   return (
@@ -136,8 +136,10 @@ export function TicketDetailPage() {
           {/* Action */}
           {isAvailable ? (
             isAuthenticated ? (
-              <Button size="lg" className="w-full" onClick={() => setConfirmBuy(true)}>
-                🎫 Buy this ticket — {money(currentPrice)}
+              // Without a quote currentPrice is only the face price, and an order at
+              // that price is refused once the event surges: wait for the quote.
+              <Button size="lg" className="w-full" disabled={!priceData} onClick={() => setConfirmBuy(true)}>
+                {priceData ? `🎫 Buy this ticket — ${money(currentPrice)}` : 'Checking the current price…'}
               </Button>
             ) : (
               <Link to="/login" state={{ from: `/tickets/${ticketId}` }}>

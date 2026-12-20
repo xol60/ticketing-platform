@@ -8,6 +8,8 @@ import com.ticketing.saga.model.SagaStatus;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -30,7 +32,8 @@ import static org.mockito.Mockito.when;
 /**
  * The saga's two scheduled jobs for sagas that stopped hearing back:
  * the payment reconcile (every 10 s, PRICING_LOCKED sagas waiting over 30 s)
- * and the stuck-saga watchdog (every 60 s, any saga idle over 5 minutes).
+ * and the stuck-saga watchdog (every 60 s, a price change unanswered for 30 s
+ * or any other saga idle over 5 minutes).
  */
 @ExtendWith(MockitoExtension.class)
 class SagaWatchdogTest {
@@ -69,6 +72,61 @@ class SagaWatchdogTest {
 
             assertThat(state.getStatus()).isEqualTo(SagaStatus.FAILED);
             verify(publisher).sendPaymentCancelCommand(any(), eq(SAGA_ID), eq(ORDER_ID), eq("PAY-1"));
+        }
+
+        /** The other steps get 5 minutes, not the 30 s of a price change. */
+        @Test
+        void aSagaInAnotherStepIsLeftAloneFor5Minutes() {
+            SagaState state = idleFor(240, SagaStatus.PRICING_LOCKED);
+
+            orchestrator.watchdogScanForStuckSagas();
+
+            assertThat(state.getStatus()).isEqualTo(SagaStatus.PRICING_LOCKED);
+            verifyNoInteractions(publisher);
+        }
+    }
+
+    @Nested
+    class PriceChangeTimeout {
+
+        /** Nobody answered the new price: the order is cancelled and the ticket freed. */
+        @Test
+        void aPriceChangeUnansweredFor30SecondsCancelsTheOrder() {
+            SagaState state = idleFor(40, SagaStatus.AWAITING_PRICE_CONFIRMATION);
+
+            orchestrator.watchdogScanForStuckSagas();
+
+            assertThat(state.getStatus()).isEqualTo(SagaStatus.CANCELLED);
+            verify(publisher).sendTicketReleaseCommand(any(), eq(SAGA_ID), eq(TICKET_ID), eq(ORDER_ID), any());
+            verify(publisher).publishOrderCancelled(any(), eq(SAGA_ID), eq(ORDER_ID), any(), eq(TICKET_ID), any());
+            verify(publisher, never()).publishOrderFailed(any(), any(), any(), any(), any(), any());
+        }
+
+        /** The user still has time to answer. */
+        @Test
+        void aPriceChangeWithin30SecondsIsLeftWaiting() {
+            SagaState state = idleFor(20, SagaStatus.AWAITING_PRICE_CONFIRMATION);
+
+            orchestrator.watchdogScanForStuckSagas();
+
+            assertThat(state.getStatus()).isEqualTo(SagaStatus.AWAITING_PRICE_CONFIRMATION);
+            verifyNoInteractions(publisher);
+        }
+
+        /**
+         * The user answered after the scan read the saga: accepted and the price is being
+         * locked again, accepted and being paid, or rejected. The answer stands.
+         */
+        @ParameterizedTest
+        @EnumSource(names = {"AWAITING_PRICE_CONFIRMATION", "PRICING_LOCKED", "CANCELLED"})
+        void aPriceChangeAnsweredSinceTheScanIsLeftAlone(SagaStatus now) {
+            idleFor(40, SagaStatus.AWAITING_PRICE_CONFIRMATION);
+            when(stateStore.load(SAGA_ID)).thenReturn(saga(0, now));
+
+            orchestrator.watchdogScanForStuckSagas();
+
+            verify(stateStore, never()).save(any());
+            verifyNoInteractions(publisher);
         }
     }
 
@@ -135,10 +193,21 @@ class SagaWatchdogTest {
     }
 
     /**
-     * A saga last updated {@code seconds} ago. load() returns what save() stored,
-     * as the real store does (Redis, then Postgres): here the same object.
+     * Stores a saga last updated {@code seconds} ago. The scan returns it only if
+     * that is before the threshold, as the real query does. load() returns what
+     * save() stored (Redis, then Postgres): here the same object.
      */
     private SagaState idleFor(long seconds, SagaStatus status) {
+        SagaState state = saga(seconds, status);
+        when(stateStore.scanStaleSagas(any())).thenAnswer(scan -> {
+            Instant threshold = scan.getArgument(0);
+            return state.getLastUpdatedAt().isBefore(threshold) ? List.of(state) : List.of();
+        });
+        lenient().when(stateStore.load(SAGA_ID)).thenReturn(state);
+        return state;
+    }
+
+    private static SagaState saga(long seconds, SagaStatus status) {
         SagaState state = new SagaState();
         state.setSagaId(SAGA_ID);
         state.setOrderId(ORDER_ID);
@@ -149,8 +218,6 @@ class SagaWatchdogTest {
         state.setStatus(status);
         state.setCurrentStep(status.name());
         state.setLastUpdatedAt(Instant.now().minusSeconds(seconds));
-        when(stateStore.scanStaleSagas(any())).thenReturn(List.of(state));
-        lenient().when(stateStore.load(SAGA_ID)).thenReturn(state);
         return state;
     }
 }

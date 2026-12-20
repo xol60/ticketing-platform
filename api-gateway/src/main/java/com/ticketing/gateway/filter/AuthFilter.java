@@ -71,7 +71,7 @@ public class AuthFilter implements GlobalFilter, Ordered {
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, GatewayFilterChain chain) {
         ServerHttpRequest original = exchange.getRequest();
-        String path = original.getPath().value();
+        String path = RoutedPath.of(original);
         HttpMethod method = original.getMethod();
 
         // The raw JWT stops here, on every path, public ones included: no
@@ -96,7 +96,7 @@ public class AuthFilter implements GlobalFilter, Ordered {
 
         Credential credential = extractCredential(original);
         if (credential == null) {
-            log.debug("No access token in header or cookie, path={}", path);
+            log.debug("No access token in header or cookie, path={}", original.getPath());
             return rejectWith401(exchange, traceId, "Missing credentials");
         }
 
@@ -104,7 +104,7 @@ public class AuthFilter implements GlobalFilter, Ordered {
         // site's page started; it cannot attach a header that way. So a write
         // carried by the cookie must come from a page we trust.
         if (credential.fromCookie() && isUnsafe(method) && !isTrustedOrigin(original)) {
-            log.warn("Cross-site write refused: {} {} origin={}", method, path,
+            log.warn("Cross-site write refused: {} {} origin={}", method, original.getPath(),
                     original.getHeaders().getOrigin());
             return rejectWith403(exchange, traceId, "Cross-site request refused");
         }
@@ -134,7 +134,7 @@ public class AuthFilter implements GlobalFilter, Ordered {
                             if (!rule.allows(identity.getRole())) {
                                 log.warn("Forbidden: userId={} role={} {} {} requires={}",
                                         identity.getUserId(), identity.getRole(),
-                                        methodName, path, rule.getRoles());
+                                        methodName, original.getPath(), rule.getRoles());
                                 return rejectWith403(exchange, traceId, "Insufficient role");
                             }
                             break; // first matching rule is authoritative
@@ -243,7 +243,7 @@ public class AuthFilter implements GlobalFilter, Ordered {
         // On logout, regardless of whether auth-service succeeds or fails,
         // evict the token from both L1 and L2 cache immediately —
         // prevents a revoked token from remaining alive in cache for up to 30 seconds.
-        if (isLogoutPath(exchange.getRequest().getPath().value())) {
+        if (isLogoutPath(RoutedPath.of(exchange.getRequest()))) {
             return downstream.then(tokenCacheService.revoke(rawToken))
                     .doOnSuccess(v -> log.info("Cache invalidated on logout userId={}", identity.getUserId()));
         }

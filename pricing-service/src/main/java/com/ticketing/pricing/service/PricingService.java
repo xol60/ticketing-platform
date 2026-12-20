@@ -29,6 +29,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -117,21 +118,13 @@ public class PricingService {
                 cmd.getSagaId(), cmd.getOrderId(), cmd.getTicketId(),
                 cmd.getUserPrice(), cmd.getFacePrice(), cmd.isConfirmed());
 
-        EventPriceRule rule = repository.findByEventId(cmd.getEventId()).orElse(null);
-
-        if (rule == null) {
-            log.warn("No price rule for eventId={}, failing saga sagaId={}", cmd.getEventId(), cmd.getSagaId());
-            publisher.publishPricingFailed(new PricingFailedEvent(
-                    cmd.getTraceId(), cmd.getSagaId(),
-                    cmd.getOrderId(), cmd.getTicketId(), ErrorCode.NO_PRICE_RULE.name()));
-            return;
-        }
-
+        Optional<EventPriceRule> rule = repository.findByEventId(cmd.getEventId());
+        BigDecimal currentMultiplier = multiplierOf(rule);
         BigDecimal facePrice = cmd.getFacePrice();
 
         // ── Confirmed re-lock: user already agreed to the new price ───────────
         if (cmd.isConfirmed()) {
-            BigDecimal expectedPrice = facePrice.multiply(rule.getSurgeMultiplier())
+            BigDecimal expectedPrice = facePrice.multiply(currentMultiplier)
                     .setScale(2, RoundingMode.HALF_UP);
             publisher.publishPricingLocked(new PricingLockedEvent(
                     cmd.getTraceId(), cmd.getSagaId(),
@@ -141,14 +134,18 @@ public class PricingService {
         }
 
         // ── Normal lock: validate userPrice against multiplier history ────────
-        BigDecimal multiplierAtOrderTime = priceHistoryRepository
-                .findMultiplierAt(cmd.getEventId(), cmd.getOrderCreatedAt());
+        // Without a rule there is no history to look up, and the multiplier was 1
+        // all along. Asking anyway would return null and take the failsafe below,
+        // which locks without checking userPrice: a made-up price would pass.
+        BigDecimal multiplierAtOrderTime = rule.isEmpty()
+                ? currentMultiplier
+                : priceHistoryRepository.findMultiplierAt(cmd.getEventId(), cmd.getOrderCreatedAt());
 
         if (multiplierAtOrderTime == null) {
             // No history — failsafe: use current multiplier
             log.warn("No multiplier history at orderCreatedAt={} for eventId={}, using current",
                     cmd.getOrderCreatedAt(), cmd.getEventId());
-            BigDecimal expectedPrice = facePrice.multiply(rule.getSurgeMultiplier())
+            BigDecimal expectedPrice = facePrice.multiply(currentMultiplier)
                     .setScale(2, RoundingMode.HALF_UP);
             publisher.publishPricingLocked(new PricingLockedEvent(
                     cmd.getTraceId(), cmd.getSagaId(),
@@ -194,7 +191,7 @@ public class PricingService {
         }
 
         // Case C — multiplier was real but has since changed: ask user to confirm the new price.
-        BigDecimal newExpectedPrice = facePrice.multiply(rule.getSurgeMultiplier())
+        BigDecimal newExpectedPrice = facePrice.multiply(currentMultiplier)
                 .setScale(2, RoundingMode.HALF_UP);
         log.info("Price changed for sagaId={}: userPrice={} newExpectedPrice={}",
                 cmd.getSagaId(), cmd.getUserPrice(), newExpectedPrice);
@@ -256,29 +253,39 @@ public class PricingService {
     /**
      * Returns the effective price for a specific ticket.
      * facePrice is fetched from ticket-service and cached in Caffeine (10 min TTL).
-     * effectivePrice = facePrice * currentSurgeMultiplier
+     * effectivePrice = facePrice * currentSurgeMultiplier (1 without a price rule)
      */
     @Transactional(readOnly = true)
     public EffectivePriceResponse getEffectivePrice(String ticketId) {
         // Single cached call — returns both facePrice and eventId
         var ticket = ticketValidationClient.getTicketSummary(ticketId);
 
-        EventPriceRule rule = repository.findByEventId(ticket.getEventId())
-                .orElseThrow(() -> new IllegalArgumentException("No price rule for event: " + ticket.getEventId()));
+        BigDecimal multiplier = multiplierOf(repository.findByEventId(ticket.getEventId()));
 
-        BigDecimal effectivePrice = ticket.getFacePrice().multiply(rule.getSurgeMultiplier())
+        BigDecimal effectivePrice = ticket.getFacePrice().multiply(multiplier)
                 .setScale(2, RoundingMode.HALF_UP);
 
         return EffectivePriceResponse.builder()
                 .ticketId(ticketId)
                 .eventId(ticket.getEventId())
                 .facePrice(ticket.getFacePrice())
-                .surgeMultiplier(rule.getSurgeMultiplier())
+                .surgeMultiplier(multiplier)
                 .effectivePrice(effectivePrice)
                 .build();
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
+
+    /**
+     * The event's current multiplier; 1 (face price) when it has no price rule.
+     *
+     * <p>Nothing forces an owner to create a rule before opening sales, and
+     * ticket-service already lists such an event at face price. Selling at that
+     * same price keeps what the buyer sees and what the buyer pays equal.
+     */
+    private static BigDecimal multiplierOf(Optional<EventPriceRule> rule) {
+        return rule.map(EventPriceRule::getSurgeMultiplier).orElse(BigDecimal.ONE);
+    }
 
     /**
      * Closes the current surge_multiplier history record and opens a new one.

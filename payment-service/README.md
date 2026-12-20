@@ -91,8 +91,8 @@ chronological replay). `notification-service` consumes the DLQ and sends an admi
 
 | Method | Path                            | Auth | Description                   |
 | ------ | ------------------------------- | ---- | ----------------------------- |
-| `GET`  | `/api/payments/{orderId}`        | Yes  | Get the payment of an order   |
-| `GET`  | `/api/payments/{orderId}/status` | Yes  | Get only its status           |
+| `GET`  | `/api/payments/{orderId}`        | Yes  | Get the payment of the caller's own order; 404 otherwise |
+| `GET`  | `/api/payments/{orderId}/status` | Yes  | Get only its status, same rule |
 | `GET`  | `/internal/payments/{orderId}`   | No (network boundary; nginx forwards only `/api/`) | Plain `PaymentResponse` or 404; saga-orchestrator asks when `payment.succeeded`/`failed` never arrived |
 
 Both read a Redis copy first (`payment:view:{orderId}`, 5 min), else the read replica.
