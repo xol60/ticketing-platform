@@ -10,7 +10,7 @@ Serves two user roles: **Buyers** (browse events, purchase tickets, resell) and 
 | Framework | React 18 + TypeScript |
 | Build | Vite 5 |
 | Styling | Tailwind CSS v4 |
-| Routing | React Router v6 |
+| Routing | React Router v7 |
 | Data fetching | TanStack Query v5 |
 | HTTP | Axios (with JWT auto-refresh interceptor) |
 | Real-time | EventSource (SSE) — order status tracking |
@@ -95,8 +95,8 @@ docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d
 
 **Auth** — JWT is validated once at the API Gateway. All downstream API calls carry `X-User-Id` and `X-User-Role` headers injected by the gateway. The Axios interceptor in `src/api/client.ts` automatically refreshes the access token on `401` and retries the original request.
 
-**Order tracking** — After placing an order, the UI opens an `EventSource` connection to `/api/orders/{id}/stream`. The backend pushes saga state transitions in real time. When a `PRICE_CHANGED` event arrives, the Price Change Modal auto-opens with a 6-minute countdown — the user must accept or reject before the saga watchdog cancels the order.
+**Order tracking** — After placing an order, the UI opens an `EventSource` connection to `/api/orders/{id}/stream`. The backend pushes saga state transitions in real time. When a `PRICE_CHANGED` event arrives, the Price Change Modal auto-opens with a 30-second countdown — the user must accept or reject before the saga watchdog cancels the order.
 
-**Dynamic pricing** — Ticket prices are fetched from the Pricing Service every 10 seconds on the Ticket Detail page. A surge badge shows the percentage above face value when demand is high.
+**Dynamic pricing** — Ticket prices are fetched from the Pricing Service every 10 seconds on the Ticket Detail page. A surge badge shows the percentage above face value when demand is high. The Buy button stays disabled until the price arrives, because an order at the face price is refused once the event has surged.
 
 **Role-based routing** — `PrivateRoute` redirects unauthenticated users to `/login`. `RoleRoute` redirects buyers away from `/creator/*` routes.

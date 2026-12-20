@@ -1,9 +1,10 @@
 # Overture — Event Ticketing Platform
 
 Microservice ticketing system — Java 21 + Spring Boot 3.5 + Spring Cloud 2025.0 + Kafka + Redis + Postgres,
-with a **conversational recommendation agent running entirely on local models**.
+with a **conversational recommendation agent running entirely on local models** and an
+**MCP server** that lets AI apps such as Claude Code find and buy tickets.
 
-Two things here are worth more attention than the service count:
+Three things here are worth more attention than the service count:
 
 - **A saga that survives partial failure.** Reserve → price lock → payment → confirm,
   with compensation, idempotency at every hop, and no service-to-service HTTP in any
@@ -12,9 +13,12 @@ Two things here are worth more attention than the service count:
   `qwen3:8b` in Ollama — no API key, no data leaving the machine — and an 8B model
   fabricates readily and *fluently*. Every fact it produces has to quote the sentence
   it came from, and is thrown away if that sentence is not there.
+- **An MCP server that does not trust the model with money.** The model can ask to buy;
+  identity, price checks and order limits are enforced outside it.
 
 ▶︎ **[Recommendation agent](#recommendation-agent)** — flow, models, hard limits, and
 what the measurements actually say.
+▶︎ **[MCP server](#mcp-server)** — tools, how to connect, and what protects the buyer.
 
 ## Prerequisites
 
@@ -24,6 +28,7 @@ what the measurements actually say.
 | Maven          | 3.9+    |
 | Docker         | 24+     |
 | Docker Compose | 2.24+   |
+| uv             | Only for the [MCP server](#mcp-server) |
 
 ### Stack versions
 
@@ -89,6 +94,9 @@ Two services sit outside the order saga, both as read models off the same
 Postgres remains the source of truth for both. If either is down — or Ollama is
 not running — the rest of the platform keeps selling tickets.
 
+The [MCP server](#mcp-server) is not in this diagram: it runs on the user's machine and
+reaches the platform through nginx, as one more client of the public API.
+
 > ▶️ **[Animated saga flows](https://htmlpreview.github.io/?https://github.com/xol60/ticketing-platform/blob/main/docs/animated-flows.html)** — interactive play/pause/step demo of all three scenarios.
 > 📄 **[Static reference](https://htmlpreview.github.io/?https://github.com/xol60/ticketing-platform/blob/main/docs/diagrams.html)** — scroll-through version for readers who prefer text + step lists.
 
@@ -120,6 +128,7 @@ Each service has its own README with API, internal architecture, and operational
 | [`search-service/`](search-service)                               | Elasticsearch read-only event search — multi-field + autocomplete + fuzzy |
 | [`agent-service/`](agent-service)                                 | Conversational recommendation agent — local LLM, pgvector, five validation gates |
 | [`ticketing-ui/`](ticketing-ui)                                   | React + TypeScript SPA                                                 |
+| [`overture-mcp/`](overture-mcp)                                   | MCP server (Python) — AI apps find and buy tickets; see [MCP server](#mcp-server) |
 | [`tests/`](tests)                                                 | Concurrent-order stress test, demo-data seeder, agent retrieval + conversation evals |
 | [`docs/`](docs)                                                   | Cross-cutting deep dives (see [Deep dives](#deep-dives) below)         |
 | `docker/`                                                         | Topic-creation script, Postgres master+slave config, Redis & Nginx confs |
@@ -217,6 +226,7 @@ docker-compose up --build --no-deps ticket-service
 | Kafka                | 9092 (internal) / 29092 (host) |
 | Elasticsearch        | 9200 (internal)                |
 | Ollama               | 11434 (host, not containerised on macOS) |
+| overture-mcp         | 8000 (host, `127.0.0.1` only, HTTP mode) |
 
 ## Kafka topics
 
@@ -240,7 +250,7 @@ listeners each service has (saga-orchestrator alone hosts 11 listeners ×
 3 threads = 33 total). The *single* place we depart from "3 per listener"
 is the `ticket.cmd` consumer.
 
-See [Consumer concurrency and stalls — the slow-lane design](#consumer-concurrency-and-stalls--the-slow-lane-design) below for why this one exception, and what happens when a thread stalls.
+See [Consumer concurrency and stalls — the slow-lane design](docs/PERFORMANCE.md#consumer-concurrency-and-stalls--the-slow-lane-design) for why this one exception, and what happens when a thread stalls.
 
 ### Unified command topics — the key ordering decision
 
@@ -377,6 +387,8 @@ flowchart LR
 | **1 — Happy path**            | `userPrice == facePrice × multiplierAtOrderTime`     | COMPLETED | CONFIRMED | CONFIRMED | SUCCESS       |
 | **2 — Accept new price**      | Case C → user POSTs `/confirm-price`                 | COMPLETED | CONFIRMED | CONFIRMED | SUCCESS (new) |
 | **3 — Decline / 30s timeout** | Case C → `/cancel-price` **or** SagaWatchdog expires | CANCELLED | CANCELLED | AVAILABLE | (none)        |
+
+An event without a price rule sells at face price (multiplier 1).
 
 All three flows converge to a **fully consistent terminal state across 4 databases** —
 no orphan rows, no half-charged payments, no leaked ticket locks.
@@ -1014,6 +1026,111 @@ sat in the negation pattern on `đừng`. Both now compile with
 - **`agent_db` is disposable.** It is a derived read model; replay the topic and
   it rebuilds, minus the human review decisions.
 
+## MCP server
+
+[`overture-mcp/`](overture-mcp) lets an AI app that speaks the
+[Model Context Protocol](https://modelcontextprotocol.io), such as Claude Code,
+find events and buy tickets on Overture. It is a small standalone Python program,
+not a twelfth service: it is outside the Maven build and `docker-compose.yml`, and
+it only calls the public API through nginx, like the browser does.
+
+```mermaid
+flowchart LR
+    User[User] <--> App[AI app and its model]
+    App <-->|MCP: stdio or HTTP| MCP[overture-mcp]
+    MCP -->|public REST API| Nginx
+    Nginx --> Gateway[API Gateway]
+```
+
+It needs neither `agent-service` nor Ollama. The [recommendation agent](#recommendation-agent)
+brings its own local model; here the model belongs to the user's AI app, and the
+server only offers it tools and facts.
+
+### What it offers
+
+| Kind | Name | What it does |
+| ---- | ---- | ------------ |
+| Tool | `find_events` | Events on sale now, filtered by keyword, category, city and dates |
+| Tool | `get_event_tickets` | Available tickets of one event, cheapest first, with the current price |
+| Tool | `place_order` | Buys one ticket. **Charges at once** |
+| Tool | `get_order` | Status, price and next step of one of the user's own orders |
+| Tool | `respond_price_change` | Accepts or declines a new price while the order waits for the buyer |
+| Resource | `overture://buying-guide` | How prices, payment, cancelling and the waiting list work |
+| Prompt | `suggest_tickets` | Asks for taste, city, dates and budget, then suggests up to three events |
+
+There is no tool to cancel or refund a paid ticket, because Overture has no API for it.
+
+### Run it over stdio: one user, one app
+
+Needs [`uv`](https://docs.astral.sh/uv/), which installs Python 3.13 and the
+dependencies on first run, and Overture running on `http://localhost`
+(`OVERTURE_URL` changes that).
+
+[`.mcp.json`](.mcp.json) already registers the server, so Claude Code opened in the
+repository root offers to start it. The order tools buy with the account in
+`overture-mcp/.env`, which git ignores; without that file only those tools stop working:
+
+```bash
+OVERTURE_USER=<username or email>
+OVERTURE_PASSWORD=<password>
+```
+
+### Run it over HTTP: each person logs in
+
+```bash
+uv run --directory overture-mcp server.py --http
+claude mcp add --transport http overture-http http://127.0.0.1:8000/mcp
+```
+
+The first command keeps running, so use a second terminal for the next one. Then, in
+Claude Code, open `/mcp`, choose `overture-http` and authenticate. Use `127.0.0.1`, not
+`localhost`: the app checks that the address is the one the server announces.
+`OVERTURE_MCP_PORT` changes the port.
+
+```
+AI app ── request without a token ──► overture-mcp ── 401, "log in here"
+AI app ── opens the browser ────────► overture-mcp login page
+                                        └─ account + password ──► Overture
+AI app ◄─ one-time code, exchanged for a token made by overture-mcp
+AI app ── request with that token ──► overture-mcp ── the user's own Overture token ──► Overture
+```
+
+The AI app never sees the password or the Overture token. Logins are kept in memory,
+so restarting the server logs everyone out.
+
+### What protects the buyer
+
+A model can misread a request, or be misled by text inside event data. The tool
+descriptions tell it to ask first, but the limits that count do not depend on it:
+
+- **Identity comes from the login**, never from a tool argument. Over HTTP the server
+  never falls back to the account in `.env`.
+- **Overture checks the owner.** Someone else's order or payment answers 404, the same
+  as one that does not exist.
+- **Overture checks the price.** An order at a made-up price is refused, and a changed
+  price has to be accepted by the buyer first.
+- **A repeated call does not buy twice.** The server sends one `Idempotency-Key` per
+  buyer, ticket and price ([Request idempotency](#request-idempotency)).
+- **At most 5 orders per buyer per hour.** The count is in memory, so a restart resets it.
+- **Only this computer can connect.** The HTTP mode listens on `127.0.0.1` and accepts
+  logins only from apps on the same machine. It has no TLS, so it is not ready to be
+  put on a public address.
+
+None of this stops a misled model from buying a real ticket at the real price, within
+the limit. Keep the AI app's own approval prompt on for `place_order` and
+`respond_price_change`.
+
+### Test and inspect
+
+```bash
+# 44 tests through a real MCP client, against a fake Overture: no Docker needed
+uv run --directory overture-mcp python -m unittest
+
+# Print the raw JSON-RPC messages: what the server offers, or one tool call
+uv run --directory overture-mcp peek.py
+uv run --directory overture-mcp peek.py find_events '{"city": "hanoi"}'
+```
+
 ## Search subsystem
 
 Dedicated `search-service` exposes two public REST endpoints
@@ -1132,10 +1249,17 @@ Two path categories bypass auth:
   same prefix still require a token. Implemented in `AuthFilter` by checking
   `HttpMethod.GET == request.getMethod()` before the public-GET prefix match.
 
+Every path rule is applied to the path as the router reads it (`RoutedPath`: decoded,
+without `;` parameters). Matching the raw path let `/api/%61dmin/...` skip the admin check.
+
+The gateway knows who is calling, not what they own. order-service and payment-service
+compare `X-User-Id` with the owner and answer 404 for anyone else's order or payment.
+
 ### Saga — orchestration pattern
 
 The `saga-orchestrator` drives each transaction step explicitly via Kafka commands.
-State is persisted in Redis (`saga:{sagaId}`) with TTL-based watchdog for stuck sagas.
+State is written to Postgres (`saga_states`, the durable copy) and cached in Redis; a
+scheduled watchdog finds and compensates stuck sagas.
 Compensation runs in reverse order on any step failure.
 
 ### Database — master/slave read routing
@@ -1182,6 +1306,10 @@ the client did not ask for. The agent never does: it only ever answers.
 
 Resilience4j circuit breaker wraps each upstream service independently.
 Rate limiter uses Redis sliding window counters keyed by `IP:userId`.
+
+> ⚠️ `docker-compose.yml` currently turns the rate limiter **off**
+> (`GATEWAY_RATE_LIMIT_ENABLED: "false"`) so that bulk seeding is not throttled. Set it
+> to `"true"` before exposing the platform.
 
 Per-path overrides via `gateway.rate-limit.path-overrides`:
 

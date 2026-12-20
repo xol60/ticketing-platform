@@ -29,8 +29,14 @@ Incoming request
 
 ### Authentication flow
 
-1. `AuthFilter` checks whether the path is in the public whitelist (e.g. `/api/auth/**`).
-2. For protected paths, the JWT is extracted from the `Authorization: Bearer <token>` header.
+1. `AuthFilter` checks whether the path is in the public whitelist (e.g. `/api/auth/login`).
+   It reads the path as the router does (`RoutedPath`: each segment decoded, `;` parameters
+   dropped). On the raw path, `/api/%61dmin/...` or `/api/admin;x/...` would skip the role
+   check and still reach the admin endpoint. The rate limiter and circuit breaker use the
+   same path; logs keep the raw one, because a decoded path can forge a log line.
+2. For protected paths, the JWT is taken from the `Authorization: Bearer <token>` header, else
+   from the `access_token` cookie. A write carried by the cookie must come from a trusted
+   `Origin`, otherwise it gets `403`.
 3. The signature is verified (HMAC-SHA256) using the shared `JWT_SECRET`.
 4. The filter checks a Redis revocation set — if the token's `jti` is revoked, the request is rejected with `401`.
 5. On success, `X-User-Id` and `X-User-Role` are forwarded downstream. The raw JWT is stripped.
@@ -51,7 +57,7 @@ Redis sliding window per user (`rate:{userId}:{ip}`). Requests exceeding the win
 | `/api/pricing/**` | pricing-service:8085 | Yes |
 | `/api/reservations/**` | reservation-service:8086 | Yes |
 | `/api/payments/**` | payment-service:8087 | Yes |
-| `/api/market/**` | secondary-market-service:8088 | Yes |
+| `/api/secondary/**` | secondary-market-service:8088 | Yes |
 
 Internal endpoints (`/internal/**`) are never exposed by the gateway.
 
