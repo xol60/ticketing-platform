@@ -50,6 +50,9 @@ agent:
   # made-up facet reads exactly like a real one. Everything under `validation`
   # below exists because of it.
   ollama:
+    # False runs the service without any model: labels can be read, search and
+    # chat ignore the message, and new events wait in Kafka.
+    enabled: ${OLLAMA_ENABLED:true}
     base-url: ${OLLAMA_BASE_URL:http://localhost:11434}
 
     llm:

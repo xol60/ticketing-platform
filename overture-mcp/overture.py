@@ -97,6 +97,14 @@ async def search_event_ids(keyword: str) -> list[str]:
     return [hit["id"] for hit in page["hits"]]
 
 
+async def event_labels() -> dict[str, dict[str, list[str]]]:
+    """Event id -> kind of label -> labels, each one approved by a person.
+
+    Comes from agent-service, which can be off while the rest of Overture runs.
+    """
+    return await get("/api/agent/search/labels")
+
+
 async def available_tickets(event_id: str) -> tuple[list[dict[str, Any]], int]:
     """Returns the tickets read, and how many are available in total."""
     tickets: list[dict[str, Any]] = []

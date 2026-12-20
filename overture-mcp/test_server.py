@@ -62,6 +62,7 @@ def ticket(ticket_id, price, row="A"):
 class FakeOverture(BaseHTTPRequestHandler):
     events: list = []
     search_hits: list = []
+    labels: dict | None = {}  # None: agent-service is off
     tickets: list = []
     broken_answer: tuple | None = None  # (status, body) sent for every request
     stuck = False
@@ -168,6 +169,8 @@ class FakeOverture(BaseHTTPRequestHandler):
         if self.stuck:
             self.finished.wait(10)
             return
+        if url.path == "/api/agent/search/labels" and self.labels is None:
+            return self.reply(502, message="Upstream service error")
         if self.broken_answer:
             status, body = self.broken_answer
         else:
@@ -183,6 +186,8 @@ class FakeOverture(BaseHTTPRequestHandler):
             return self.events
         if path == "/api/search/events":
             return {"hits": [{"id": event_id} for event_id in self.search_hits]}
+        if path == "/api/agent/search/labels":
+            return self.labels
         start = int(query["page"]) * int(query["size"])
         return {
             "totalAvailable": len(self.tickets),
@@ -257,6 +262,50 @@ class FindEventsTest(ToolTest):
         self.fake.events = [event("a")]
         found = await self.data("find_events", city="Saigon")
         self.assertIn("Hà Nội", found["note"])
+
+    async def test_label_filters_combine(self):
+        lively = {"atmosphere": ["high-energy-crowd"]}
+        music = {"format": ["live-music-concert"]}
+        self.fake.events = [event(name) for name in ("match", "calm", "race", "london")]
+        self.fake.events[3]["venueCity"] = "London"
+        self.fake.labels = {
+            "match": lively | music | {"scale": ["broadcast-audience", "stadium-crowd"]},
+            "calm": music | {"atmosphere": ["calm-and-unhurried"], "scale": ["stadium-crowd"]},
+            "race": lively | {"format": ["motorsport-race"], "scale": ["stadium-crowd"]},
+            "london": lively | music | {"scale": ["stadium-crowd"]},
+        }
+        found = await self.data(
+            "find_events",
+            city="hanoi",
+            atmosphere="high-energy-crowd",
+            event_format="live-music-concert",
+            crowd="stadium-crowd",
+        )
+        self.assertEqual([item["event_id"] for item in found["events"]], ["match"])
+        self.assertEqual(found["events"][0]["labels"], self.fake.labels["match"])
+        self.assertIsNone(found["note"])
+
+    async def test_says_how_many_events_have_no_label(self):
+        self.fake.events = [event(name) for name in ("match", "calm", "no-mood", "unknown")]
+        self.fake.labels = {
+            "match": {"atmosphere": ["high-energy-crowd"]},
+            "calm": {"atmosphere": ["calm-and-unhurried"]},
+            "no-mood": {"format": ["live-music-concert"]},
+        }
+        found = await self.data("find_events", atmosphere="high-energy-crowd")
+        self.assertEqual([item["event_id"] for item in found["events"]], ["match"])
+        self.assertIn("2 more events", found["note"])
+
+    async def test_works_without_labels_while_agent_service_is_off(self):
+        self.fake.events = [event("a")]
+        self.fake.labels = None
+        self.assertEqual(await self.ids(), ["a"])
+
+    async def test_never_pretends_to_have_filtered_by_a_label(self):
+        self.fake.events = [event("a")]
+        self.fake.labels = None
+        message = await self.error("find_events", atmosphere="high-energy-crowd")
+        self.assertIn("without them", message)
 
     async def test_does_not_leak_other_fields(self):
         self.fake.events = [event("a")]

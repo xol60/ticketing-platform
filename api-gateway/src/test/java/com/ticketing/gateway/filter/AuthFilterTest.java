@@ -173,6 +173,13 @@ class AuthFilterTest {
         assertThat(forwarded.get()).isNotNull();
     }
 
+    /** overture-mcp reads these without a login. */
+    @Test
+    void anyoneCanReadTheEventLabels() {
+        run(MockServerHttpRequest.get("/api/agent/search/labels").build());
+        assertThat(forwarded.get()).isNotNull();
+    }
+
     @Test
     void publicPathStillDropsTheAccessCookie() {
         run(MockServerHttpRequest.post("/api/auth/refresh")

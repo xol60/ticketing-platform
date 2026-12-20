@@ -27,6 +27,22 @@ import overture
 from login import OvertureLogin
 
 Category = Literal["CONCERT", "SPORTS", "THEATER", "CONFERENCE"]
+# Labels from the tag table of agent-service. A label that a reviewer adds there
+# shows up in the results, but can be a filter only once it is listed here.
+Atmosphere = Literal[
+    "high-energy-crowd", "calm-and-unhurried", "caught-up-in-a-story", "focused-and-technical"
+]
+EventFormat = Literal[
+    "live-music-concert",
+    "orchestral-classical",
+    "staged-drama",
+    "team-sport-fixture",
+    "motorsport-race",
+    "combat-sport",
+    "conference-keynote",
+    "short-form-talks",
+]
+CrowdSize = Literal["stadium-crowd", "broadcast-audience"]
 Limit = Annotated[int, Field(ge=1, le=50)]
 READ_ONLY = ToolAnnotations(read_only_hint=True)
 SPENDS_MONEY = ToolAnnotations(
@@ -74,6 +90,7 @@ class Event(BaseModel):
     date: date
     category: str | None
     summary: str | None
+    labels: dict[str, list[str]]
 
 
 class EventList(BaseModel):
@@ -154,9 +171,26 @@ def buyer() -> Iterator[overture.Session | None]:
 @mcp.tool(annotations=READ_ONLY)
 async def find_events(
     keyword: Annotated[
-        str | None, Field(description="Event name, artist or venue, not a category")
+        str | None,
+        Field(
+            description="Event name, artist or venue. Compares spelling, not meaning, so "
+            "never put a mood or a kind of event here"
+        ),
     ] = None,
     category: Category | None = None,
+    atmosphere: Annotated[
+        Atmosphere | None, Field(description="How it feels to be there")
+    ] = None,
+    event_format: Annotated[
+        EventFormat | None, Field(description="What happens there; finer than category")
+    ] = None,
+    crowd: Annotated[
+        CrowdSize | None,
+        Field(
+            description="stadium-crowd: tens of thousands of people there. "
+            "broadcast-audience: millions watch from home. Small crowds have no label"
+        ),
+    ] = None,
     city: str | None = None,
     date_from: Annotated[date | None, Field(description="First day, YYYY-MM-DD")] = None,
     date_to: Annotated[date | None, Field(description="Last day, YYYY-MM-DD")] = None,
@@ -165,13 +199,26 @@ async def find_events(
     """Find events whose tickets are on sale now on Overture.
 
     All filters are optional and combine. With no filter, lists every event,
-    soonest first. Use the summaries to suggest events that fit what the user
-    likes. Does not return prices: call get_event_tickets with an event_id.
+    soonest first. Use the labels and summaries to suggest events that fit what
+    the user likes. Nothing here says whether an event suits one person or a
+    group: if asked, say that you are guessing. Does not return prices: call
+    get_event_tickets with an event_id.
     """
+    wanted = {"atmosphere": atmosphere, "format": event_format, "scale": crowd}
+    wanted = {kind: label for kind, label in wanted.items() if label}
     by_keyword = bool(keyword and keyword.strip())
     with failures_shown_to_model():
         on_sale = await overture.events_on_sale()
         ranked_ids = await overture.search_event_ids(keyword) if by_keyword else []
+    try:
+        labels = await overture.event_labels()
+    except overture.OvertureError as error:
+        if wanted:
+            raise ToolError(
+                "Overture cannot filter by atmosphere, event_format or crowd right now. "
+                "Call find_events again without them and choose from the summaries."
+            ) from error
+        labels = {}
 
     if by_keyword:
         by_id = {event["eventId"]: event for event in on_sale}
@@ -180,6 +227,7 @@ async def find_events(
         events = sorted(on_sale, key=lambda event: event["eventDate"])
 
     found = []
+    unlabelled = 0
     for event in events:
         day = date.fromisoformat(event["eventDate"][:10])
         if category and event["category"] != category:
@@ -189,6 +237,12 @@ async def find_events(
         if date_from and day < date_from:
             continue
         if date_to and day > date_to:
+            continue
+        own = labels.get(event["eventId"], {})
+        if any(kind in own and label not in own[kind] for kind, label in wanted.items()):
+            continue
+        if any(kind not in own for kind in wanted):
+            unlabelled += 1
             continue
         found.append(
             Event(
@@ -200,6 +254,7 @@ async def find_events(
                 date=day,
                 category=event["category"],
                 summary=event["shortDescription"],
+                labels=own,
             )
         )
 
@@ -207,6 +262,12 @@ async def find_events(
     cities = sorted({event["venueCity"] for event in on_sale if event["venueCity"]})
     if city and not any(plain(city) in plain(name) for name in cities):
         note = f"No events in {city!r}. Cities with events on sale: {', '.join(cities)}"
+    elif unlabelled:
+        note = (
+            f"{unlabelled} more events were left out because nobody has labelled them for "
+            "this yet. They may fit too: to see them, leave out atmosphere, event_format "
+            "and crowd."
+        )
     return EventList(total_found=len(found), events=found[:limit], note=note)
 
 
@@ -395,8 +456,9 @@ def suggest_tickets() -> str:
 
 1. If I have not told you yet, ask me in one message what I enjoy, which city,
    which dates, and my budget per ticket. I may leave any of them open.
-2. Call find_events with the city and dates. Read the summaries and choose at
-   most three events that fit what I enjoy.
+2. Call find_events with the city and dates, and with atmosphere, event_format
+   or crowd if I described one. Read the summaries and choose at most three
+   events that fit what I enjoy.
 3. Call get_event_tickets for those events only, with my budget as max_price.
 4. For each event, give the date, the place, the cheapest price and one
    sentence on why it fits me. If nothing fits, say which limit to relax.

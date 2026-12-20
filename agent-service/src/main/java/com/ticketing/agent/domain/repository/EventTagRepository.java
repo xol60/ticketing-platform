@@ -36,6 +36,21 @@ public interface EventTagRepository extends JpaRepository<EventTag, EventTag.Key
     List<Object[]> findApprovedPairs(@Param("tagIds") Collection<Integer> tagIds,
                                      @Param("eventIds") Collection<String> eventIds);
 
+    /**
+     * Every approved tag of every event, for {@code EventLabels}.
+     *
+     * @return rows of {@code [event_id, dim, slug]}
+     */
+    @Query(value = """
+            SELECT et.event_id, t.dim, t.slug
+              FROM event_tag et
+              JOIN tag t ON t.id = et.tag_id
+             WHERE et.approved_at IS NOT NULL
+               AND t.dim IS NOT NULL
+             ORDER BY et.event_id, t.dim, t.slug
+            """, nativeQuery = true)
+    List<Object[]> findApprovedLabels();
+
     /** Same rule as facets: re-ingest replaces machine rows, human rows stand. */
     /**
      * Clears machine suggestions before a re-ingest writes fresh ones.

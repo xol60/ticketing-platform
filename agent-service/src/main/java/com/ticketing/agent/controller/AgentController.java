@@ -12,6 +12,7 @@ import com.ticketing.agent.dto.ChatRequest;
 import com.ticketing.agent.dto.ChatResponse;
 import com.ticketing.agent.dto.SearchRequest;
 import com.ticketing.agent.dto.SearchResponse;
+import com.ticketing.agent.search.EventLabels;
 import com.ticketing.agent.search.SearchResult;
 import com.ticketing.agent.search.SearchService;
 import com.ticketing.common.dto.ApiResponse;
@@ -38,6 +39,7 @@ import java.util.stream.Collectors;
 public class AgentController {
 
     private final SearchService        searchService;
+    private final EventLabels          eventLabels;
     private final TagCurationService curationService;
     private final com.ticketing.agent.review.ReviewQueueService reviewQueueService;
     private final com.ticketing.agent.ingest.IngestionService ingestionService;
@@ -70,6 +72,18 @@ public class AgentController {
                 .relaxations(result.relaxations())
                 .usedVibe(result.usedVibe())
                 .build());
+    }
+
+    /**
+     * The approved tags of every event: event id → dim → slugs.
+     *
+     * <p>Uses no model, so it works with {@code agent.ollama.enabled=false}.
+     * Public because the gateway opens everything that starts with
+     * {@code /api/agent/search}.
+     */
+    @GetMapping("/search/labels")
+    public ApiResponse<Map<String, Map<String, List<String>>>> labels() {
+        return ApiResponse.ok(eventLabels.byEvent());
     }
 
     /**

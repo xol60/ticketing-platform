@@ -165,6 +165,10 @@ public class OllamaClient {
     }
 
     private JsonNode post(HttpClient http, String path, ObjectNode body, int readTimeoutMs) {
+        if (!config.isEnabled()) {
+            // Ollama loads a model on the first call, so one call costs gigabytes.
+            throw new OllamaException("Ollama is switched off (agent.ollama.enabled=false)");
+        }
         String url = config.getBaseUrl() + path;
         try {
             HttpRequest request = HttpRequest.newBuilder()

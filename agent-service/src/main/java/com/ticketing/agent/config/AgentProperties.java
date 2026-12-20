@@ -36,6 +36,13 @@ public class AgentProperties {
 
     @Data
     public static class Ollama {
+        /**
+         * False runs the service without any model, to save memory: labels can
+         * still be read, search and chat ignore the message and return a general
+         * shortlist, and new events wait in Kafka.
+         */
+        private boolean enabled = true;
+
         @NotBlank private String baseUrl;
         @Valid private Llm       llm       = new Llm();
         @Valid private Embedding embedding = new Embedding();

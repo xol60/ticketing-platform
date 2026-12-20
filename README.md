@@ -475,6 +475,16 @@ ollama pull qwen3:8b && ollama pull bge-m3
 docker compose --profile ollama-container up -d
 ```
 
+`docker-compose.yml` starts `agent-service` with the models **off**, because they need
+about 6 GB of memory. The agent then only serves the approved event labels
+(`GET /api/agent/search/labels`). Search and chat still answer, but without reading the
+message: everyone gets the same general shortlist. New events wait in Kafka. To use the
+agent or label new events, start it with the models on:
+
+```bash
+OLLAMA_ENABLED=true docker compose up -d agent-service
+```
+
 ### Two flows
 
 **Ingestion** (offline, once per event) consumes `event.search.indexed` — the
@@ -1042,15 +1052,15 @@ flowchart LR
     Nginx --> Gateway[API Gateway]
 ```
 
-It needs neither `agent-service` nor Ollama. The [recommendation agent](#recommendation-agent)
-brings its own local model; here the model belongs to the user's AI app, and the
-server only offers it tools and facts.
+It needs no Ollama. The [recommendation agent](#recommendation-agent) brings its own
+local model; here the model belongs to the user's AI app, and the server only offers it
+tools and facts.
 
 ### What it offers
 
 | Kind | Name | What it does |
 | ---- | ---- | ------------ |
-| Tool | `find_events` | Events on sale now, filtered by keyword, category, city and dates |
+| Tool | `find_events` | Events on sale now, filtered by keyword, category, city, dates and [labels](#search-by-atmosphere-format-and-crowd) |
 | Tool | `get_event_tickets` | Available tickets of one event, cheapest first, with the current price |
 | Tool | `place_order` | Buys one ticket. **Charges at once** |
 | Tool | `get_order` | Status, price and next step of one of the user's own orders |
@@ -1059,6 +1069,25 @@ server only offers it tools and facts.
 | Prompt | `suggest_tickets` | Asks for taste, city, dates and budget, then suggests up to three events |
 
 There is no tool to cancel or refund a paid ticket, because Overture has no API for it.
+
+### Search by atmosphere, format and crowd
+
+The keyword search compares spelling, so a word like "lively" finds nothing useful. For a
+mood, the AI app's model picks one of the labels that a person has already approved for
+the recommendation agent, and the server filters by it:
+
+```
+"something lively in Hanoi"
+   → the AI app's model: find_events(city="Hanoi", atmosphere="high-energy-crowd")
+   → overture-mcp: events on sale + GET /api/agent/search/labels
+   → events with that label, and how many have not been labelled yet
+```
+
+`agent-service` serves the labels from its database without calling a model. If it is
+off, `find_events` still works, but refuses the three label filters instead of ignoring
+them. New events get labels only after the agent has read them with its models on
+([Models](#models)) and a person has approved the result. No label says whether an event
+suits one person or a group.
 
 ### Run it over stdio: one user, one app
 
@@ -1123,7 +1152,7 @@ the limit. Keep the AI app's own approval prompt on for `place_order` and
 ### Test and inspect
 
 ```bash
-# 44 tests through a real MCP client, against a fake Overture: no Docker needed
+# 48 tests through a real MCP client, against a fake Overture: no Docker needed
 uv run --directory overture-mcp python -m unittest
 
 # Print the raw JSON-RPC messages: what the server offers, or one tool call
