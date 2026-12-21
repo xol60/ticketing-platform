@@ -68,6 +68,7 @@ class FakeOverture(BaseHTTPRequestHandler):
     labels: dict | None = {}  # None: agent-service is off
     nearest: list | None = []  # None: the embedding model is off
     tickets: list = []
+    ticket_info: dict = {}  # ticket id -> what /api/tickets/{id} answers
     broken_answer: tuple | None = None  # (status, body) sent for every request
     stuck = False
     finished = threading.Event()
@@ -140,6 +141,7 @@ class FakeOverture(BaseHTTPRequestHandler):
                 "status": "PENDING",
                 "upcoming": list(self.next_statuses),
                 "userId": user,
+                "createdAt": f"2026-12-21T10:00:{len(self.orders):02d}Z",
             } | body
         return self.orders[self.by_key[user, key]] | {"status": "PENDING"}
 
@@ -159,6 +161,13 @@ class FakeOverture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urlsplit(self.path)
+        if url.path == "/api/orders":
+            user = self.owner_of("Bearer token", self.headers["Authorization"])
+            if not user:
+                return self.reply(401, message="Invalid or expired token")
+            if self.reads_fail:
+                return self.reply(502, message="Upstream service error")
+            return self.reply(200, [o for o in self.orders.values() if o["userId"] == user])
         if url.path.startswith("/api/orders/"):
             user = self.owner_of("Bearer token", self.headers["Authorization"])
             if not user:
@@ -177,6 +186,11 @@ class FakeOverture(BaseHTTPRequestHandler):
             return self.reply(502, message="Upstream service error")
         if url.path == "/api/agent/search/labels/nearest" and self.nearest is None:
             return self.reply(500, message="Internal server error")
+        ticket_id = url.path.removeprefix("/api/tickets/")
+        if ticket_id != url.path and "/" not in ticket_id and ticket_id != "events":
+            if ticket_id not in self.ticket_info:
+                return self.reply(404, message=f"Ticket not found: {ticket_id}")
+            return self.reply(200, self.ticket_info[ticket_id])
         if self.broken_answer:
             status, body = self.broken_answer
         else:
@@ -522,6 +536,7 @@ class OrderTest(ToolTest):
         self.replace(server, "over_http", True)
         self.assertIn("did nothing", await self.error("place_order", **self.BUY))
         self.assertIn("did nothing", await self.error("get_order", order_id="order-1"))
+        self.assertIn("did nothing", await self.error("list_my_orders"))
         self.assertEqual(self.fake.logins, 0)
 
     async def test_wrong_password_is_reported_but_not_repeated(self):
@@ -543,6 +558,66 @@ class OrderTest(ToolTest):
 
     async def test_does_not_leak_the_user_id(self):
         self.assertNotIn("tester-id", str(await self.call("place_order", **self.BUY)))
+
+    # The user's own orders.
+
+    def bought(self, order_id, status, created, ticket_id="t1", **more):
+        self.fake.orders[order_id] = {
+            "id": order_id,
+            "userId": "tester-id",
+            "ticketId": ticket_id,
+            "status": status,
+            "requestedPrice": 100,
+            "createdAt": created,
+            "paymentReference": "pay-secret",
+            "sagaId": "saga-secret",
+            "upcoming": [],
+        } | more
+
+    def use_my_orders(self):
+        # Overture sends them in no particular order, and times with 0 to 9 decimals:
+        # as text, .4Z would come after .409667Z.
+        self.bought("old", "CONFIRMED", "2026-12-01T10:00:00Z", finalPrice=95)
+        self.bought("gave-up", "CANCELLED", "2026-12-03T10:00:00.4Z")
+        self.bought("new", "CONFIRMED", "2026-12-03T10:00:00.409667Z", "t2", finalPrice=100)
+        self.bought("not-mine", "CONFIRMED", "2026-12-04T10:00:00Z", userId="someone-else")
+        self.fake.ticket_info = {
+            "t1": {"eventId": "a", "eventName": "Event a", "section": "Economy", "row": "A",
+                   "seat": "1"},
+            "t2": {"eventId": "over", "eventName": "Old show", "section": None, "row": None,
+                   "seat": "7"},
+        }
+        self.fake.events = [event("a", openForSales=False)]  # sales over, show not yet
+
+    async def test_lists_the_tickets_the_user_owns_newest_first(self):
+        self.use_my_orders()
+        mine = await self.data("list_my_orders")
+        self.assertEqual([order["order_id"] for order in mine["orders"]], ["new", "old"])
+        self.assertEqual(mine["orders_by_status"], {"CONFIRMED": 2, "CANCELLED": 1})
+        new, old = mine["orders"]
+        self.assertEqual((old["event_name"], old["seat"]), ("Event a", "Economy, row A, seat 1"))
+        self.assertEqual((old["paid_price"], old["event_date"]), (95, "2027-05-10"))
+        self.assertEqual((new["seat"], new["event_date"]), ("seat 7", None))
+
+    async def test_lists_every_order_when_asked(self):
+        self.use_my_orders()
+        mine = await self.data("list_my_orders", status="ALL", limit=2)
+        self.assertEqual([order["order_id"] for order in mine["orders"]], ["new", "gave-up"])
+        self.assertEqual(mine["total_matching"], 3)
+        self.assertIsNone(mine["orders"][1]["paid_price"])
+
+    async def test_lists_orders_even_if_their_tickets_cannot_be_read(self):
+        self.use_my_orders()
+        self.fake.ticket_info = {}
+        mine = await self.data("list_my_orders")
+        self.assertEqual([order["event_name"] for order in mine["orders"]], [None, None])
+        self.assertIn("2 orders", mine["note"])
+
+    async def test_order_list_does_not_leak_other_fields(self):
+        self.use_my_orders()
+        listed = str(await self.call("list_my_orders", status="ALL"))
+        for secret in ("tester-id", "pay-secret", "saga-secret"):
+            self.assertNotIn(secret, listed)
 
 
 class GuideAndPromptTest(unittest.IsolatedAsyncioTestCase):
@@ -576,6 +651,7 @@ class StdioTest(unittest.IsolatedAsyncioTestCase):
                 "get_event_tickets": True,
                 "place_order": False,
                 "get_order": True,
+                "list_my_orders": True,
                 "respond_price_change": False,
             },
         )
@@ -707,6 +783,15 @@ class HttpTest(ToolTest):
         buyers = [order["userId"] for order in self.fake.orders.values()]
         self.assertEqual(buyers, ["ann-id", "bob-id"])
 
+    async def test_each_person_lists_only_their_own_orders(self):
+        self.fake.next_statuses = [{"status": "CONFIRMED", "finalPrice": 120.5}]
+        async with self.app_of("ann") as ann, self.app_of("bob") as bob:
+            await ann.call_tool("place_order", OrderTest.BUY)
+            ann_has = (await ann.call_tool("list_my_orders", {})).structured_content
+            bob_has = (await bob.call_tool("list_my_orders", {})).structured_content
+        self.assertEqual([order["order_id"] for order in ann_has["orders"]], ["order-1"])
+        self.assertEqual((bob_has["orders"], bob_has["orders_by_status"]), ([], {}))
+
     async def test_one_persons_failed_order_does_not_repeat_anothers(self):
         async with self.app_of("ann") as ann, self.app_of("bob") as bob:
             self.fake.next_statuses = [{"status": "CONFIRMED", "finalPrice": 120.5}]
@@ -799,6 +884,17 @@ class HttpTest(ToolTest):
         self.assertEqual(renewed.status_code, 200, renewed.text)
         self.assertEqual(self.status_with(renewed.json()["access_token"]), 400)
         self.assertEqual(self.renew(app, tokens).status_code, 400)  # used once, also on disk
+
+    async def test_an_app_that_stays_open_keeps_working_after_a_restart(self):
+        # Claude Code keeps its MCP session id, and does not ask for a new one by itself.
+        self.fake.events = [event("a")]
+        async with self.app_of("ann", mode="legacy") as app:
+            self.assertFalse((await app.call_tool("find_events", {})).is_error)
+            self.stop_server()
+            self.start_server()
+            again = await app.call_tool("find_events", {})
+        self.assertFalse(again.is_error, again.content)
+        self.assertEqual(again.structured_content["total_found"], 1)
 
     def test_the_files_hold_no_token_that_works(self):
         _, tokens = self.log_in()

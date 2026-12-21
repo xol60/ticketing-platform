@@ -1066,6 +1066,7 @@ tools and facts. Only the [search by vibe](#search-by-vibe) uses a small local m
 | Tool | `get_event_tickets` | Available tickets of one event, cheapest first, with the current price |
 | Tool | `place_order` | Buys one ticket. **Charges at once** |
 | Tool | `get_order` | Status, price and next step of one of the user's own orders |
+| Tool | `list_my_orders` | The user's own orders, newest first, with event, seat and price. Bought tickets only, unless asked for all |
 | Tool | `respond_price_change` | Accepts or declines a new price while the order waits for the buyer |
 | Resource | `overture://buying-guide` | How prices, payment, cancelling and the waiting list work |
 | Prompt | `suggest_tickets` | Asks for taste, city, dates and budget, then suggests up to three events |
@@ -1143,9 +1144,14 @@ can read and git ignores:
 The key sits on the same disk, so this protects the file on its own, in a backup for
 example, not against someone who can read all your files. Delete both files, or lose the
 key, and everyone logs in again. A renewed Overture token is written before the app
-hears of it, because Overture accepts each refresh token once. MCP sessions stay in the
-SDK's memory, so after a restart the app has to start a new one: reconnect in `/mcp` if
-it does not. `OVERTURE_MCP_LOGINS` moves the file.
+hears of it, because Overture accepts each refresh token once. `OVERTURE_MCP_LOGINS`
+moves the file.
+
+The server keeps no MCP session (`stateless_http`). Each request carries the token, and
+the token alone says who is calling, so an app that stays open keeps working after a
+restart. Without this, Claude Code got `Session not found` until the user reconnected in
+`/mcp`. The cost: the server cannot send the app anything unasked, nor ask it a question
+in the middle of a tool call. No tool here needs either.
 
 ### Run it over stdio: one user, one app
 
@@ -1194,7 +1200,7 @@ the limit. Keep the AI app's own approval prompt on for `place_order` and
 ### Test and inspect
 
 ```bash
-# 59 tests through a real MCP client, against a fake Overture: no Docker needed
+# 65 tests through a real MCP client, against a fake Overture: no Docker needed
 uv run --directory overture-mcp python -m unittest
 
 # Print the raw JSON-RPC messages: what the server offers, or one tool call

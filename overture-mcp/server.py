@@ -10,11 +10,12 @@ import sys
 import time
 import unicodedata
 import uuid
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Awaitable, Iterator
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, TypeVar
 
 from mcp.server import MCPServer
 from mcp.server.auth.middleware.auth_context import get_access_token
@@ -34,6 +35,7 @@ SPENDS_MONEY = ToolAnnotations(
     read_only_hint=False, destructive_hint=True, idempotent_hint=True
 )
 OrderId = Annotated[str, Field(pattern=r"^[\w-]+$", description="From place_order.")]
+OrderStatus = Literal["CONFIRMED", "PRICE_CHANGED", "PENDING", "FAILED", "CANCELLED"]
 ORDER_WAIT_SECONDS = 15
 POLL_SECONDS = 0.5
 MAX_ORDERS_PER_HOUR = 5  # per buyer
@@ -126,6 +128,24 @@ class Order(BaseModel):
     paid_price: float | None
     reason: str | None
     next_step: str
+
+
+class MyOrder(BaseModel):
+    order_id: str
+    status: str
+    event_name: str | None
+    event_date: date | None  # None once the event is no longer open
+    seat: str | None
+    agreed_price: float
+    paid_price: float | None
+    ordered_at: datetime
+
+
+class MyOrderList(BaseModel):
+    orders_by_status: dict[str, int]  # every order of the user, also those not listed
+    total_matching: int
+    orders: list[MyOrder]
+    note: str | None = None
 
 
 WITHOUT_LABELS = "Call find_events without labels and choose from the summaries."
@@ -479,6 +499,73 @@ async def get_order(order_id: OrderId) -> Order:
         return report(session, await overture.order(session, order_id))
 
 
+T = TypeVar("T")
+
+
+async def or_none(call: Awaitable[T]) -> T | None:
+    """For details that the answer can do without."""
+    try:
+        return await call
+    except overture.OvertureError:
+        return None
+
+
+def seat_of(ticket: dict[str, Any]) -> str:
+    parts = [ticket["section"], ticket["row"] and f"row {ticket['row']}", f"seat {ticket['seat']}"]
+    return ", ".join(part for part in parts if part)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_my_orders(
+    status: Annotated[
+        OrderStatus | Literal["ALL"],
+        Field(description="CONFIRMED: the tickets the user owns. ALL: every order"),
+    ] = "CONFIRMED",
+    limit: Limit = 10,
+) -> MyOrderList:
+    """List the user's own orders, newest first.
+
+    Use it when the user asks which tickets they have or what they ordered.
+    orders_by_status counts all of them, also those not listed. For what to do
+    next with one order, call get_order.
+    """
+    with failures_shown_to_model(), buyer() as session:
+        orders = await overture.my_orders(session)
+    matching = [order for order in orders if status in ("ALL", order["status"])]
+    for order in matching:
+        order["createdAt"] = datetime.fromisoformat(order["createdAt"])
+    matching.sort(key=lambda order: order["createdAt"], reverse=True)
+    shown = matching[:limit]
+
+    # Overture's order knows only its ticket. The ticket knows its event.
+    tickets = await asyncio.gather(
+        *(or_none(overture.ticket(order["ticketId"])) for order in shown)
+    )
+    day_of = {
+        event["eventId"]: date.fromisoformat(event["eventDate"][:10])
+        for event in await or_none(overture.open_events()) or []
+    }
+    unknown = tickets.count(None)
+    return MyOrderList(
+        orders_by_status=Counter(order["status"] for order in orders),
+        total_matching=len(matching),
+        orders=[
+            MyOrder(
+                order_id=order["id"],
+                status=order["status"],
+                event_name=ticket and ticket["eventName"],
+                event_date=ticket and day_of.get(ticket["eventId"]),
+                seat=ticket and seat_of(ticket),
+                agreed_price=order["requestedPrice"],
+                paid_price=order.get("finalPrice") if order["status"] == "CONFIRMED" else None,
+                ordered_at=order["createdAt"],
+            )
+            for order, ticket in zip(shown, tickets)
+        ],
+        note=f"The event of {unknown} orders could not be read." if unknown else None,
+    )
+
+
 @mcp.tool(annotations=SPENDS_MONEY)
 async def respond_price_change(
     order_id: OrderId,
@@ -536,7 +623,15 @@ def run_http() -> None:
     login.store = LoginStore.on_disk(LOGINS)
     # Only this computer can connect to 127.0.0.1. The SDK then also refuses requests
     # from web pages: a Host or Origin header that is not localhost.
-    mcp.run(transport="streamable-http", host="127.0.0.1", port=HTTP_PORT)
+    mcp.run(
+        transport="streamable-http",
+        host="127.0.0.1",
+        port=HTTP_PORT,
+        # Each request stands alone: the token says who calls, and no tool asks the
+        # app anything back. MCP sessions would live in memory, so after a restart
+        # Claude Code would get "Session not found" until the user reconnected.
+        stateless_http=True,
+    )
 
 
 if __name__ == "__main__":

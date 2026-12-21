@@ -85,10 +85,18 @@ async def get(path: str, **params: Any) -> Any:
     return data_in(await send("GET", path, params=params))
 
 
+async def open_events() -> list[dict[str, Any]]:
+    """Events whose status is OPEN, also those whose sales have not begun or are over."""
+    return await get("/api/tickets/events")
+
+
 async def events_on_sale() -> list[dict[str, Any]]:
-    events = await get("/api/tickets/events")
-    # An OPEN event can still be outside its sales window.
-    return [event for event in events if event["openForSales"]]
+    return [event for event in await open_events() if event["openForSales"]]
+
+
+async def ticket(ticket_id: str) -> dict[str, Any]:
+    """Any ticket, sold or not, with the name of its event."""
+    return await get(f"/api/tickets/{ticket_id}")
 
 
 async def search_event_ids(keyword: str) -> list[str]:
@@ -193,6 +201,12 @@ async def place_order(
         headers={"Idempotency-Key": key},
         json={"ticketId": ticket_id, "requestedPrice": price},
     )
+
+
+async def my_orders(session: Session | None) -> list[dict[str, Any]]:
+    """Every order of the buyer, in no particular order. Overture knows the buyer
+    from the token, so nobody can ask for someone else's."""
+    return await as_buyer(session, "GET", "/api/orders")
 
 
 async def order(session: Session | None, order_id: str) -> dict[str, Any]:
