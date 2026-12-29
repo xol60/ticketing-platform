@@ -135,6 +135,9 @@ class PaymentReadCacheTest {
         assertThat(service.getPaymentByOrderId(cmd.getOrderId()).getStatus()).isEqualTo(PaymentStatus.SUCCESS);
 
         service.cancelPayment(cancel(cmd));
+        assertThat(service.getPaymentByOrderId(cmd.getOrderId()).getStatus())
+                .as("SUCCESS is gone as soon as the refund is owed").isEqualTo(PaymentStatus.REFUND_REQUESTED);
+        assertThat(service.processNextDue()).as("a worker gives the refund").isTrue();
 
         Payment row = paymentRepository.findByOrderId(cmd.getOrderId()).orElseThrow();
         assertThat(row.getStatus()).as("database").isEqualTo(PaymentStatus.REFUNDED);
@@ -170,6 +173,7 @@ class PaymentReadCacheTest {
         Payment asTheReaderLoadedIt = paymentRepository.findByOrderId(cmd.getOrderId()).orElseThrow();
 
         service.cancelPayment(cancel(cmd));
+        service.processNextDue();
         readCache.put(asTheReaderLoadedIt);
 
         assertThat(service.getPaymentByOrderId(cmd.getOrderId()).getStatus()).isEqualTo(PaymentStatus.REFUNDED);

@@ -137,7 +137,7 @@ public class GatewayProperties {
          * for bulk seeding / dev; re-enable before production.
          */
         private boolean enabled = true;
-        // requests per second per key (IP:userId)
+        // requests per second per key (the client's IP)
         private int  requestsPerSecond = 20;
         private int  burstCapacity     = 40;
         private long windowSeconds     = 60;

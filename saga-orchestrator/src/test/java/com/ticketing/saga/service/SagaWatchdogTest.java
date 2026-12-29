@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -147,11 +148,12 @@ class SagaWatchdogTest {
             verify(publisher, never()).sendPaymentCancelCommand(any(), any(), any(), any());
         }
 
-        /** payment.failed was lost: the saga fails the order; nothing to refund. */
-        @Test
-        void aFailedPaymentWhoseEventWasLostFailsTheOrder() {
+        /** payment.failed was lost: the saga fails the order; payment-service sees to any refund itself. */
+        @ParameterizedTest
+        @ValueSource(strings = {"FAILED", "REFUND_REQUESTED", "REFUNDED"})
+        void aFailedPaymentWhoseEventWasLostFailsTheOrder(String status) {
             SagaState state = idleFor(40, SagaStatus.PRICING_LOCKED);
-            when(payments.find(ORDER_ID)).thenReturn(Optional.of(payment("FAILED", null, "Card declined")));
+            when(payments.find(ORDER_ID)).thenReturn(Optional.of(payment(status, null, "Card declined")));
 
             orchestrator.reconcilePayments();
 

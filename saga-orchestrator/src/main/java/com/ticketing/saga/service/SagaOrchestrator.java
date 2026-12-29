@@ -597,7 +597,8 @@ public class SagaOrchestrator {
                 onPaymentSucceeded(new PaymentSucceededEvent(sagaId, sagaId,
                         state.getOrderId(), state.getUserId(), payment.amount(), payment.paymentReference()));
             }
-            case "FAILED", "REFUNDED" -> {
+            // REFUND_REQUESTED: the refund is on its way, so there is no sale either.
+            case "FAILED", "REFUND_REQUESTED", "REFUNDED" -> {
                 String reason = payment.failureReason() != null
                         ? payment.failureReason() : "PAYMENT_" + payment.status();
                 log.warn("No payment.failed for sagaId={} after {}s, payment-service says {} ({}): compensating",

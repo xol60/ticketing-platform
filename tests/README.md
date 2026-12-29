@@ -133,7 +133,7 @@ A clean run looks like:
 | **CONFIRMED orders** | Orders that completed the full saga successfully |
 | **FAILED / CANCELLED** | Orders that hit a compensation path (ticket race lost, payment exhausted retries, pricing rejected, etc.) |
 | **Cross-DB consistency** | Asserts that for every CONFIRMED order, a CONFIRMED ticket and a SUCCESS payment exist. Mismatch ⇒ real data integrity bug |
-| **End-to-end** | Heavily influenced by the simulated 80% gateway-failure rate in `ExternalPaymentGateway`; payment retries dominate p99 |
+| **End-to-end** | Heavily influenced by the simulated 20% gateway-decline rate in `SimulatedPaymentGateway`; payment retries dominate p99 |
 
 ---
 
@@ -185,8 +185,8 @@ no orders should stay in PENDING indefinitely.
 
 ### Drive payment retries
 
-Edit `payment-service/src/main/java/.../ExternalPaymentGateway.java` and bump
-the `FAIL_PROBABILITY` constant from 0.8 to 0.95. Re-run. Expect more orders
+Edit `payment-service/src/main/java/.../SimulatedPaymentGateway.java` and lower
+the `SUCCESS_RATE` constant from 0.80 to 0.05. Re-run. Expect more orders
 to exhaust the 3-attempt budget and hit DLQ, with admin-alert notifications
 emitted. Confirms the watchdog + DLQ + alert pipeline.
 
@@ -205,7 +205,7 @@ Response: "Rate limit exceeded — please slow down"
 HTTP 429, retryAfterSeconds=60
 ```
 
-**Root cause**: Gateway sliding-window rate limit at 20 req/s per `IP:userId`.
+**Root cause**: Gateway sliding-window rate limit, then keyed by `IP:userId` (now by IP).
 A burst of 15 in 100 ms is well under 20/s — but cumulative recent requests
 in the sliding window from earlier tests push it over.
 

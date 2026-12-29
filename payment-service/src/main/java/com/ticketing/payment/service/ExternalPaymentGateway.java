@@ -1,69 +1,64 @@
 package com.ticketing.payment.service;
 
-import lombok.extern.slf4j.Slf4j;
-import org.springframework.stereotype.Component;
-
-import java.util.UUID;
-import java.util.concurrent.ThreadLocalRandom;
+import java.util.Optional;
 
 /**
- * Simulates an external payment gateway (e.g. Stripe, Braintree).
+ * The payment provider (Stripe, Braintree, ...), as {@link PaymentService} needs it.
  *
- * <p>charge() — 80% success, 20% failure.
- * <p>refund()  — always succeeds (real gateways can fail; a production implementation
- *               would retry with exponential back-off and alert on DLQ).
+ * <p>We cannot commit to our database and to the provider at the same time, so
+ * any call can end with money moved and nothing written down. What makes that
+ * repairable is the provider's own memory: a charge has a number of its own,
+ * (order, attempt), which goes along as the idempotency key. Asking again under
+ * the same number returns the first answer instead of charging again.
  */
-@Component
-@Slf4j
-public class ExternalPaymentGateway {
+public interface ExternalPaymentGateway {
 
     /**
-     * Attempt a charge. Throws {@link PaymentGatewayException} on simulated failure.
+     * Charges the buyer, or returns the first answer if this (order, attempt)
+     * was asked before.
      *
-     * @param orderId  order identifier (used as idempotency/correlation key)
-     * @param attempt  current attempt number (1-based)
-     * @return PaymentResult with a generated reference on success
+     * @param attempt 1-based; a new attempt is a new charge
+     * @return charged or declined: either way, the provider has decided
+     * @throws PaymentGatewayException no answer, so the charge may have been made or not
      */
-    public PaymentResult charge(String orderId, int attempt) {
-        double roll = ThreadLocalRandom.current().nextDouble();
-        log.info("[ExternalGateway] CHARGE orderId={} attempt={} roll={:.2f}", orderId, attempt, roll);
+    PaymentResult charge(String orderId, int attempt);
 
-        if (roll < 0.80) {
-            String reference = "PAY-" + UUID.randomUUID().toString().substring(0, 8).toUpperCase();
-            log.info("[ExternalGateway] CHARGE SUCCESS orderId={} reference={}", orderId, reference);
+    /**
+     * What became of a charge, without making one.
+     *
+     * @return empty when the provider never received it, so no money moved
+     * @throws PaymentGatewayException no answer: still not known
+     */
+    Optional<PaymentResult> find(String orderId, int attempt);
+
+    /**
+     * Gives a charge back. Safe to repeat: one reference is refunded once.
+     *
+     * @param reference the {@code paymentReference} the charge returned
+     * @throws PaymentGatewayException no answer, or refused: the money may still be held
+     */
+    void refund(String orderId, String reference);
+
+    /** @param reference set when charged; {@code failureReason} set when declined */
+    record PaymentResult(boolean success, String reference, String failureReason) {
+
+        public static PaymentResult charged(String reference) {
             return new PaymentResult(true, reference, null);
         }
 
-        String reason = "Simulated gateway failure on attempt " + attempt;
-        log.warn("[ExternalGateway] CHARGE FAILURE orderId={} reason={}", orderId, reason);
-        throw new PaymentGatewayException(reason);
+        public static PaymentResult declined(String reason) {
+            return new PaymentResult(false, null, reason);
+        }
     }
 
-    /**
-     * Refund a previously successful charge.
-     *
-     * <p>In this simulation refunds always succeed. A production implementation should:
-     * <ul>
-     *   <li>Retry on transient gateway errors</li>
-     *   <li>Publish to a DLQ and alert on permanent failure</li>
-     *   <li>Handle "already refunded" idempotency from the gateway</li>
-     * </ul>
-     *
-     * @param orderId   order identifier for logging / idempotency
-     * @param reference the {@code paymentReference} returned by the original charge
-     */
-    public void refund(String orderId, String reference) {
-        log.info("[ExternalGateway] REFUND orderId={} reference={}", orderId, reference);
-        // Always succeeds in simulation.
-    }
-
-    // ── Inner types ──────────────────────────────────────────────────────────
-
-    public record PaymentResult(boolean success, String reference, String failureReason) {}
-
-    public static class PaymentGatewayException extends RuntimeException {
+    /** The provider gave no usable answer. A declined card is an answer, not this. */
+    class PaymentGatewayException extends RuntimeException {
         public PaymentGatewayException(String message) {
             super(message);
+        }
+
+        public PaymentGatewayException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

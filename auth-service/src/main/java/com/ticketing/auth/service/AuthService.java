@@ -12,6 +12,7 @@ import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.exception.AuthException;
 import com.ticketing.auth.kafka.SecurityEventProducer;
 import com.ticketing.auth.security.JwtTokenService;
+import com.ticketing.auth.security.LoginAttemptStore;
 import com.ticketing.auth.security.RefreshGraceStore;
 import com.ticketing.auth.security.TokenGenerationStore;
 import com.ticketing.auth.security.TokenRevocationStore;
@@ -24,6 +25,7 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
@@ -41,6 +43,7 @@ public class AuthService {
     private final TokenGenerationStore   tokenGenerations;
     private final SecurityEventProducer  securityEventProducer;
     private final RefreshGraceStore      graceStore;
+    private final LoginAttemptStore      loginAttempts;
 
     // ── Register ──────────────────────────────────────────────────────────────
 
@@ -81,17 +84,16 @@ public class AuthService {
         if (!user.isEnabled()) {
             throw AuthException.accountDisabled();
         }
-        if (user.isAccountLocked()) {
-            throw AuthException.accountLocked(0);
+        // Counted first, checked second: see LoginAttemptStore.
+        Duration wait = loginAttempts.take(user.getId(), ipAddress);
+        if (!wait.isZero()) {
+            log.warn("Login refused, too many wrong passwords userId={} ip={}", user.getId(), ipAddress);
+            throw AuthException.accountLocked(wait.toSeconds() + 1);
         }
         if (!passwordEncoder.matches(request.getPassword(), user.getPasswordHash())) {
-            user.recordFailedLogin();
-            userRepository.save(user);
             throw AuthException.invalidCredentials();
         }
-
-        user.recordSuccessfulLogin();
-        userRepository.save(user);
+        loginAttempts.clear(user.getId(), ipAddress);
 
         // A login starts a new device session: a new family.
         Minted refresh = mintRefreshToken(user, UUID.randomUUID().toString(), ipAddress, deviceInfo);

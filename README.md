@@ -1329,6 +1329,10 @@ Two path categories bypass auth:
 Every path rule is applied to the path as the router reads it (`RoutedPath`: decoded,
 without `;` parameters). Matching the raw path let `/api/%61dmin/...` skip the admin check.
 
+Each service checks the ADMIN role again on its own `/api/admin/**` endpoints
+(`AdminRoleCheck` in common-lib), so one mistake in the gateway's path rules is not enough
+to expose them.
+
 The gateway knows who is calling, not what they own. order-service and payment-service
 compare `X-User-Id` with the owner and answer 404 for anyone else's order or payment.
 
@@ -1382,7 +1386,7 @@ the client did not ask for. The agent never does: it only ever answers.
 ### Circuit breaker + rate limiter — gateway only
 
 Resilience4j circuit breaker wraps each upstream service independently.
-Rate limiter uses Redis sliding window counters keyed by `IP:userId`.
+Rate limiter uses Redis sliding window counters keyed by the client IP.
 
 > ⚠️ `docker-compose.yml` currently turns the rate limiter **off**
 > (`GATEWAY_RATE_LIMIT_ENABLED: "false"`) so that bulk seeding is not throttled. Set it

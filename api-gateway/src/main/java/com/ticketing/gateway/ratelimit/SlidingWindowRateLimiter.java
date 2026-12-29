@@ -53,7 +53,7 @@ public class SlidingWindowRateLimiter {
             RedisScript.of(SLIDING_WINDOW_SCRIPT, Long.class);
 
     /**
-     * @param windowKey identifies the rate limit bucket (e.g. "192.168.1.1:user-123")
+     * @param windowKey identifies the rate limit bucket (the client's IP)
      * @param path      request path — used to look up per-path limits
      * @return Mono<true> if request is allowed, Mono<false> if rate limited
      */

@@ -10,6 +10,8 @@ import com.ticketing.payment.domain.repository.PaymentRepository;
 import com.ticketing.payment.dto.response.PaymentResponse;
 import com.ticketing.payment.kafka.PaymentEventPublisher;
 import com.ticketing.payment.mapper.PaymentMapper;
+import com.ticketing.payment.service.ExternalPaymentGateway.PaymentGatewayException;
+import com.ticketing.payment.service.ExternalPaymentGateway.PaymentResult;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.OptimisticLockingFailureException;
@@ -46,18 +48,31 @@ import java.util.UUID;
  * the charge deadline (end of the ticket's hold): past it the payment ends
  * FAILED with {@code TICKET_HOLD_EXPIRED}, uncharged.
  *
+ * <h3>No answer is not a no</h3>
+ * The gateway and our database cannot commit together. A timeout, a crash or a
+ * failed commit can leave a charge made and not written down. So:
+ * <ul>
+ *   <li>Before a charge is sent, {@code chargeInDoubt} is committed; only the
+ *       commit that records the answer clears it.</li>
+ *   <li>A row taken again while still in doubt is asked for again under the
+ *       <em>same</em> attempt number, which the gateway answers without charging
+ *       twice (see {@link ExternalPaymentGateway}).</li>
+ *   <li>If the charge is no longer wanted by then (cancelled, or the hold is
+ *       over), {@link ExternalPaymentGateway#find} tells whether it was made:
+ *       if so it is refunded, and only if not does the payment end FAILED.</li>
+ * </ul>
+ *
  * <h3>Cancellation / refund handling</h3>
  * A {@link PaymentCancelCommand} can arrive at any point:
  * <ul>
- *   <li><b>While status = PENDING, no gateway call in flight</b>: marked
- *       {@code CANCELLATION_REQUESTED}; the watchdog picks it up when
- *       {@code nextRetryAt} is due and ends it FAILED — nothing was charged.</li>
- *   <li><b>While a gateway call is in flight (PENDING, claim lease in the future)</b>:
- *       same mark; {@link #processNextDue} checks after the gateway responds and
- *       refunds if the charge succeeded, or ends it FAILED if it did not.</li>
- *   <li><b>After gateway already returned success (status = SUCCESS)</b>:
- *       {@link #cancelPayment} calls {@code gateway.refund()} immediately.</li>
+ *   <li><b>PENDING</b>: marked {@code CANCELLATION_REQUESTED}. A gateway call in
+ *       flight then ends in a refund if it charged. Otherwise the watchdog picks
+ *       the row up when {@code nextRetryAt} is due and ends it.</li>
+ *   <li><b>SUCCESS</b>: marked {@code REFUND_REQUESTED}.</li>
  * </ul>
+ * Every refund goes the same way: {@code REFUND_REQUESTED} is committed first,
+ * then a worker calls {@code gateway.refund()}, again and again until it goes
+ * through, and only then writes {@code REFUNDED}.
  */
 @Service
 @RequiredArgsConstructor
@@ -73,8 +88,16 @@ public class PaymentService {
      * same row meanwhile.  Must be longer than the worst-case gateway round-trip.
      */
     static final Duration CLAIM_LEASE  = Duration.ofSeconds(30);
+    /** How soon to ask again after a charge got no answer. Short: the ticket is on hold meanwhile. */
+    static final Duration ASK_AGAIN    = Duration.ofSeconds(5);
     /** How many times a read-modify-save that lost a race with another thread is run. */
     static final int      CONFLICT_RUNS = 3;
+
+    // Why a payment ended without the buyer paying: kept in failure_reason.
+    private static final String HOLD_EXPIRED            = ErrorCode.TICKET_HOLD_EXPIRED.name();
+    private static final String SAGA_CANCEL             = "SAGA_CANCEL";
+    private static final String CANCELLED_BEFORE_CHARGE = "CANCELLED_BEFORE_CHARGE";
+    private static final String CANCELLED_MID_FLIGHT    = "CANCELLATION_REQUESTED_MID_FLIGHT";
 
     private final PaymentRepository      paymentRepository;
     private final ExternalPaymentGateway gateway;
@@ -145,7 +168,7 @@ public class PaymentService {
     public boolean processNextDue() {
         Taken taken = txTemplate.execute(tx -> takeNextDue());
         if (!taken.found()) return false;
-        if (taken.job() != null) charge(taken.job());
+        if (taken.gatewayCall() != null) taken.gatewayCall().run();
         return true;
     }
 
@@ -155,12 +178,29 @@ public class PaymentService {
         Payment p = paymentRepository.lockNextDue(now).orElse(null);
         if (p == null) return Taken.NONE_DUE;
 
-        // Cancelled with no gateway call in flight: nothing was charged, so
-        // nothing to refund. The saga asked for this and has already compensated,
-        // so no event goes back to it.
-        if (p.getStatus() == PaymentStatus.CANCELLATION_REQUESTED) {
+        if (p.getStatus() == PaymentStatus.REFUND_REQUESTED) {
+            lease(p, now);
+            RefundJob job = new RefundJob(p.getId(), p.getOrderId(), p.getSagaId(), p.getTraceId(),
+                    p.getUserId(), p.getAmount(), p.getPaymentReference(), p.getFailureReason());
+            return Taken.toCall(() -> refund(job));
+        }
+
+        boolean cancelled = p.getStatus() == PaymentStatus.CANCELLATION_REQUESTED;
+        boolean holdOver  = p.getChargeDeadline() != null && now.isAfter(p.getChargeDeadline());
+
+        // Nobody wants this charge any more, but an earlier call never told us
+        // whether it was made. Ending the payment here would keep the buyer's money.
+        if (p.isChargeInDoubt() && (cancelled || holdOver)) {
+            lease(p, now);
+            ChargeJob job = jobFor(p);
+            return Taken.toCall(() -> settleUnwanted(job));
+        }
+
+        // Cancelled with no charge made: nothing to refund. The saga asked for this
+        // and has already compensated, so no event goes back to it.
+        if (cancelled) {
             log.info("[Watchdog] Cancelled before any charge orderId={}", p.getOrderId());
-            failWithoutCharge(p, "CANCELLED_BEFORE_CHARGE");
+            failWithoutCharge(p, CANCELLED_BEFORE_CHARGE);
             return Taken.SETTLED;
         }
 
@@ -168,18 +208,18 @@ public class PaymentService {
         // that is being (or has been) released. Fail instead, and tell the saga,
         // which releases the ticket and fails the order. A charge that started
         // before the deadline is covered by ticket-service's CHARGE_GRACE.
-        if (p.getChargeDeadline() != null && now.isAfter(p.getChargeDeadline())) {
+        if (holdOver) {
             log.warn("[Watchdog] Charge deadline passed orderId={} deadline={} attempts so far={} — not charging",
                     p.getOrderId(), p.getChargeDeadline(), p.getAttemptCount());
-            failWithoutCharge(p, ErrorCode.TICKET_HOLD_EXPIRED.name());
-            publisher.publishPaymentFailedDirect(
-                    p.getTraceId(), p.getSagaId(), p.getOrderId(), p.getUserId(),
-                    ErrorCode.TICKET_HOLD_EXPIRED.name(), p.getAttemptCount());
+            failWithoutCharge(p, HOLD_EXPIRED);
+            publishHoldExpired(jobFor(p));
             return Taken.SETTLED;
         }
 
-        int nextAttempt = p.getAttemptCount() + 1;
-        if (nextAttempt > MAX_ATTEMPTS) {
+        // A charge in doubt keeps its number: under a new one the gateway would
+        // take it for another charge.
+        int attempt = p.isChargeInDoubt() ? p.getAttemptCount() : p.getAttemptCount() + 1;
+        if (attempt > MAX_ATTEMPTS) {
             // Safety net; normally the last declined attempt ends it (step 3b).
             log.warn("[Watchdog] Exhausted retries for orderId={}", p.getOrderId());
             markFailed(p, "Max attempts exhausted");
@@ -187,27 +227,41 @@ public class PaymentService {
             return Taken.SETTLED;
         }
 
-        // The lease: not due again until it ends, so nobody else takes it meanwhile.
-        p.setAttemptCount(nextAttempt);
+        p.setAttemptCount(attempt);
+        p.setChargeInDoubt(true);
+        lease(p, now);
+        ChargeJob job = jobFor(p);
+        return Taken.toCall(() -> charge(job));
+    }
+
+    /** Not due again until the lease ends, so nobody else takes the row during the gateway call. */
+    private void lease(Payment p, Instant now) {
         p.setNextRetryAt(now.plus(CLAIM_LEASE));
         paymentRepository.save(p);
-        return Taken.toCharge(new ChargeJob(p.getId(), p.getOrderId(), p.getSagaId(),
-                p.getTraceId(), p.getUserId(), p.getAmount(), nextAttempt));
     }
 
     /** Steps 2 and 3 for a payment step 1 took: the gateway call, then its outcome. */
     private void charge(ChargeJob job) {
         // ── Step 2: call gateway (no DB connection held) ─────────────────────
         log.info("[Watchdog] Charging orderId={} attempt={}/{}", job.orderId(), job.attempt(), MAX_ATTEMPTS);
-        String ref;
+        PaymentResult answer;
         try {
-            ref = gateway.charge(job.orderId(), job.attempt()).reference();
-        } catch (ExternalPaymentGateway.PaymentGatewayException ex) {
+            answer = gateway.charge(job.orderId(), job.attempt());
+        } catch (PaymentGatewayException ex) {
+            // The card may have been charged. The row stays in doubt; ask again soon.
+            log.warn("[Watchdog] No answer for orderId={} attempt={}, asking again in {}s: {}",
+                    job.orderId(), job.attempt(), ASK_AGAIN.toSeconds(), ex.getMessage());
+            inTxRetryingOnConflict(tx -> askAgainSoon(job));
+            return;
+        }
+
+        if (!answer.success()) {
             // ── Step 3b: declined — schedule the next attempt, or give up ────
-            log.warn("[Watchdog] Charge failed orderId={} attempt={}: {}", job.orderId(), job.attempt(), ex.getMessage());
-            boolean gaveUp = inTxRetryingOnConflict(tx -> recordDeclined(job, ex.getMessage()));
+            log.warn("[Watchdog] Charge declined orderId={} attempt={}: {}",
+                    job.orderId(), job.attempt(), answer.failureReason());
+            boolean gaveUp = inTxRetryingOnConflict(tx -> recordDeclined(job, answer.failureReason()));
             if (gaveUp) {
-                publishFailed(job.traceId(), job.sagaId(), job.orderId(), job.userId(), ex.getMessage());
+                publishFailed(job.traceId(), job.sagaId(), job.orderId(), job.userId(), answer.failureReason());
             }
             return;
         }
@@ -215,36 +269,53 @@ public class PaymentService {
         // ── Step 3a: charged ─────────────────────────────────────────────────
         // Events go out only after the commit: a run that loses a race and is
         // run again (see inTxRetryingOnConflict) must not have announced anything.
-        boolean cancelledMeanwhile = inTxRetryingOnConflict(tx -> recordCharged(job, ref));
-        if (cancelledMeanwhile) {
-            gateway.refund(job.orderId(), ref);
-            publisher.publishPaymentRefundedDirect(
-                    job.traceId(), job.sagaId(), job.orderId(), job.userId(),
-                    job.amount(), ref, "CANCELLATION_REQUESTED_MID_FLIGHT");
-        } else {
-            publisher.publishPaymentSucceededDirect(
-                    job.traceId(), job.sagaId(), job.orderId(), job.userId(), job.amount(), ref);
+        boolean paid = inTxRetryingOnConflict(tx -> recordCharged(job, answer.reference()));
+        if (paid) {
+            publisher.publishPaymentSucceededDirect(job.traceId(), job.sagaId(),
+                    job.orderId(), job.userId(), job.amount(), answer.reference());
         }
     }
 
     /**
+     * Whether this job's answer is still missing. A call that outlasts its lease
+     * overlaps with the worker that took the row next, and both get the same
+     * answer from the gateway: the first one records it, the second changes nothing.
+     */
+    private static boolean awaitsAnswer(Payment p, ChargeJob job) {
+        return p.isChargeInDoubt() && p.getAttemptCount() == job.attempt();
+    }
+
+    /** After a charge without an answer, in a transaction. If this fails too, the lease brings the row back. */
+    private Void askAgainSoon(ChargeJob job) {
+        Payment fresh = paymentRepository.findById(job.paymentId()).orElseThrow();
+        if (awaitsAnswer(fresh, job)) {
+            fresh.setNextRetryAt(Instant.now().plus(ASK_AGAIN));
+            paymentRepository.save(fresh);
+        }
+        return null;
+    }
+
+    /**
      * Step 3a, in a transaction: the card was charged.
-     * @return true if a cancel landed during the call, so the charge must be refunded
+     * @return true if the payment is now SUCCESS, so the saga must be told; false
+     *         if a cancel landed during the call, so the charge will be refunded
      */
     private boolean recordCharged(ChargeJob job, String ref) {
         Payment fresh = paymentRepository.findById(job.paymentId()).orElseThrow();
-        boolean cancelled = fresh.getStatus() == PaymentStatus.CANCELLATION_REQUESTED;
-        fresh.setStatus(cancelled ? PaymentStatus.REFUNDED : PaymentStatus.SUCCESS);
+        if (!awaitsAnswer(fresh, job)) return false;
         fresh.setPaymentReference(ref);
+        if (fresh.getStatus() == PaymentStatus.CANCELLATION_REQUESTED) {
+            log.warn("[Watchdog] Cancellation mid-flight for orderId={} — refunding ref={}", job.orderId(), ref);
+            requestRefund(fresh, CANCELLED_MID_FLIGHT);
+            return false;
+        }
+        fresh.setStatus(PaymentStatus.SUCCESS);
+        fresh.setChargeInDoubt(false);
         fresh.setNextRetryAt(null);
         paymentRepository.save(fresh);
         readCache.putAfterCommit(fresh);
-        if (cancelled) {
-            log.warn("[Watchdog] Cancellation mid-flight for orderId={} — refunding ref={}", job.orderId(), ref);
-        } else {
-            log.info("[Watchdog] Payment SUCCESS orderId={} ref={}", job.orderId(), ref);
-        }
-        return cancelled;
+        log.info("[Watchdog] Payment SUCCESS orderId={} ref={}", job.orderId(), ref);
+        return true;
     }
 
     /**
@@ -253,14 +324,13 @@ public class PaymentService {
      */
     private boolean recordDeclined(ChargeJob job, String reason) {
         Payment fresh = paymentRepository.findById(job.paymentId()).orElse(null);
-        if (fresh == null) return false;
+        if (fresh == null || !awaitsAnswer(fresh, job)) return false;
         if (fresh.getStatus() == PaymentStatus.CANCELLATION_REQUESTED) {
             // Cancelled while this attempt was in flight, and the attempt failed:
             // no money moved, so the cancel is simply done.
-            failWithoutCharge(fresh, "CANCELLED_BEFORE_CHARGE");
+            failWithoutCharge(fresh, CANCELLED_BEFORE_CHARGE);
             return false;
         }
-        if (fresh.getStatus() != PaymentStatus.PENDING) return false;
 
         if (job.attempt() >= MAX_ATTEMPTS) {
             markFailed(fresh, reason);
@@ -268,6 +338,7 @@ public class PaymentService {
         }
         // Backoff before the next attempt: the row is due again then.
         long backoffSec = BACKOFF_S[job.attempt() - 1];
+        fresh.setChargeInDoubt(false);
         fresh.setNextRetryAt(Instant.now().plusSeconds(backoffSec));
         paymentRepository.save(fresh);
         log.info("[Watchdog] Retry scheduled for orderId={} in {}s (attempt {}/{})",
@@ -275,11 +346,82 @@ public class PaymentService {
         return false;
     }
 
+    /**
+     * Ends a payment that is no longer wanted while a charge is in doubt: asks
+     * the gateway whether it was made, and refunds it if so. Without an answer
+     * nothing changes, and the row is taken again when its lease ends.
+     */
+    private void settleUnwanted(ChargeJob job) {
+        Optional<PaymentResult> found;
+        try {
+            found = gateway.find(job.orderId(), job.attempt());
+        } catch (PaymentGatewayException ex) {
+            log.error("[Watchdog] Cannot tell if orderId={} attempt={} was charged, asking again in {}s: {}",
+                    job.orderId(), job.attempt(), CLAIM_LEASE.toSeconds(), ex.getMessage());
+            return;
+        }
+        String ref = found.filter(PaymentResult::success).map(PaymentResult::reference).orElse(null);
+        log.warn("[Watchdog] Unwanted charge in doubt orderId={} attempt={}: {}", job.orderId(), job.attempt(),
+                ref == null ? "never made" : "made, refunding ref=" + ref);
+        boolean holdExpired = inTxRetryingOnConflict(tx -> recordUnwanted(job, ref));
+        if (holdExpired) publishHoldExpired(job);
+    }
+
+    /**
+     * {@link #settleUnwanted}'s transaction.
+     * @param ref the charge to refund, or null when none was made
+     * @return true if the hold ran out rather than the saga cancelling, so the saga must be told
+     */
+    private boolean recordUnwanted(ChargeJob job, String ref) {
+        Payment fresh = paymentRepository.findById(job.paymentId()).orElseThrow();
+        if (!awaitsAnswer(fresh, job)) return false;
+        boolean cancelled = fresh.getStatus() == PaymentStatus.CANCELLATION_REQUESTED;
+        if (ref != null) {
+            fresh.setPaymentReference(ref);
+            requestRefund(fresh, cancelled ? CANCELLED_MID_FLIGHT : HOLD_EXPIRED);
+        } else {
+            failWithoutCharge(fresh, cancelled ? CANCELLED_BEFORE_CHARGE : HOLD_EXPIRED);
+        }
+        return !cancelled;
+    }
+
+    /**
+     * Gives the money back, for a payment that is REFUND_REQUESTED. If the gateway
+     * does not confirm, or the commit after it fails, the row is taken again when
+     * its lease ends. The gateway refunds one reference once, so repeating is safe.
+     */
+    private void refund(RefundJob job) {
+        try {
+            gateway.refund(job.orderId(), job.reference());
+        } catch (PaymentGatewayException ex) {
+            log.error("[Watchdog] Refund not confirmed, buyer still owed orderId={} ref={}, trying again in {}s: {}",
+                    job.orderId(), job.reference(), CLAIM_LEASE.toSeconds(), ex.getMessage());
+            return;
+        }
+        boolean recorded = inTxRetryingOnConflict(tx -> recordRefunded(job));
+        if (recorded) {
+            publisher.publishPaymentRefundedDirect(job.traceId(), job.sagaId(), job.orderId(),
+                    job.userId(), job.amount(), job.reference(), job.reason());
+        }
+    }
+
+    private boolean recordRefunded(RefundJob job) {
+        Payment fresh = paymentRepository.findById(job.paymentId()).orElseThrow();
+        if (fresh.getStatus() != PaymentStatus.REFUND_REQUESTED) return false;
+        fresh.setStatus(PaymentStatus.REFUNDED);
+        fresh.setNextRetryAt(null);
+        paymentRepository.save(fresh);
+        readCache.putAfterCommit(fresh);
+        log.info("[Watchdog] Payment REFUNDED orderId={} ref={}", job.orderId(), job.reference());
+        return true;
+    }
+
     // ── Command: cancel / refund ─────────────────────────────────────────────
 
     /**
-     * Handles a {@link PaymentCancelCommand} from the saga orchestrator.
-     * Idempotent: a second cancel on an already-REFUNDED or FAILED record is a no-op.
+     * Handles a {@link PaymentCancelCommand} from the saga orchestrator. Only
+     * writes down what must happen; the watchdog's workers do it, and keep at it
+     * if the gateway is unreachable. Idempotent: a second cancel is a no-op.
      *
      * <p>A watchdog worker may save the same row at the same moment (taking it, or
      * recording the gateway's answer). Whoever commits second fails the
@@ -289,24 +431,11 @@ public class PaymentService {
     public void cancelPayment(PaymentCancelCommand cmd) {
         log.warn("[PaymentService] Cancel requested for orderId={} sagaId={} ref={}",
                 cmd.getOrderId(), cmd.getSagaId(), cmd.getPaymentReference());
-
-        Refund refund = inTxRetryingOnConflict(tx -> markCancelled(cmd));
-
-        // Refund call outside TX — no DB connection held during network I/O
-        if (refund != null) {
-            gateway.refund(cmd.getOrderId(), refund.reference());
-            publisher.publishPaymentRefundedDirect(
-                    cmd.getTraceId(), cmd.getSagaId(),
-                    cmd.getOrderId(), refund.userId(),
-                    refund.amount(), refund.reference(), "SAGA_CANCEL");
-        }
+        inTxRetryingOnConflict(tx -> markCancelled(cmd));
     }
 
-    /**
-     * The cancel's transaction.
-     * @return the charge to refund, or null when nothing was charged
-     */
-    private Refund markCancelled(PaymentCancelCommand cmd) {
+    /** The cancel's transaction. */
+    private Void markCancelled(PaymentCancelCommand cmd) {
         Payment payment = paymentRepository.findByOrderId(cmd.getOrderId()).orElse(null);
         if (payment == null) {
             log.warn("[PaymentService] Cancel: no payment record for orderId={}", cmd.getOrderId());
@@ -315,9 +444,9 @@ public class PaymentService {
 
         switch (payment.getStatus()) {
             case PENDING -> {
-                // Not charged yet. Mark it; whoever touches it next finishes it:
+                // Mark it; whoever touches it next finishes it:
                 //  - a gateway call in flight: its outcome refunds (success) or ends it (failure);
-                //  - otherwise the watchdog, once next_retry_at is due, ends it FAILED, no charge.
+                //  - otherwise the watchdog, once next_retry_at is due.
                 // next_retry_at is kept: it still says when no call can be in flight
                 // (end of the claim lease or of the backoff). Nulling it, as before,
                 // hid the row from the watchdog for good.
@@ -325,27 +454,17 @@ public class PaymentService {
                 payment.setStatus(PaymentStatus.CANCELLATION_REQUESTED);
                 paymentRepository.save(payment);
                 readCache.putAfterCommit(payment);
-                return null;
             }
             case SUCCESS -> {
-                // Already charged — refund (after the commit)
                 log.warn("[PaymentService] Cancel: refunding SUCCESS payment orderId={} ref={}",
                         cmd.getOrderId(), payment.getPaymentReference());
-                payment.setStatus(PaymentStatus.REFUNDED);
-                payment.setNextRetryAt(null);
-                paymentRepository.save(payment);
-                readCache.putAfterCommit(payment);
-                return new Refund(payment.getPaymentReference(), payment.getAmount(), payment.getUserId());
+                requestRefund(payment, SAGA_CANCEL);
             }
-            case CANCELLATION_REQUESTED, REFUNDED -> {
+            case CANCELLATION_REQUESTED, REFUND_REQUESTED, REFUNDED ->
                 log.info("[PaymentService] Cancel: already in progress/done orderId={} status={}",
                         cmd.getOrderId(), payment.getStatus());
-                return null;
-            }
-            case FAILED -> {
+            case FAILED ->
                 log.info("[PaymentService] Cancel: no-op for orderId={} (already failed)", cmd.getOrderId());
-                return null;
-            }
         }
         return null;
     }
@@ -384,9 +503,20 @@ public class PaymentService {
         }
     }
 
+    /** Writes down that a charge must be given back; a worker takes it from here at once. */
+    private void requestRefund(Payment payment, String reason) {
+        payment.setStatus(PaymentStatus.REFUND_REQUESTED);
+        payment.setFailureReason(reason);
+        payment.setChargeInDoubt(false);
+        payment.setNextRetryAt(Instant.now());
+        paymentRepository.save(payment);
+        readCache.putAfterCommit(payment);
+    }
+
     /** Ends a payment that never charged anyone: no money moved, nothing to refund. */
     private void failWithoutCharge(Payment payment, String reason) {
         payment.setStatus(PaymentStatus.FAILED);
+        payment.setChargeInDoubt(false);
         payment.setFailureReason(reason);
         payment.setNextRetryAt(null);
         paymentRepository.save(payment);
@@ -396,6 +526,7 @@ public class PaymentService {
     /** Ends a payment whose attempts all failed. The events go out via {@link #publishFailed}. */
     private void markFailed(Payment payment, String reason) {
         payment.setStatus(PaymentStatus.FAILED);
+        payment.setChargeInDoubt(false);
         payment.setFailureReason(reason);
         payment.setNextRetryAt(null);
         payment.setAttemptCount(MAX_ATTEMPTS);
@@ -412,20 +543,33 @@ public class PaymentService {
         publisher.publishAdminNotificationDirect(traceId, sagaId, orderId, userId, reason);
     }
 
-    /** A charge step 1 decided to make: what steps 2 and 3 need, read while the row was locked. */
+    /** Tells the saga that no charge will come because the ticket's hold ran out: it releases the ticket. */
+    private void publishHoldExpired(ChargeJob job) {
+        publisher.publishPaymentFailedDirect(job.traceId(), job.sagaId(), job.orderId(), job.userId(),
+                HOLD_EXPIRED, job.attempt());
+    }
+
+    private static ChargeJob jobFor(Payment p) {
+        return new ChargeJob(p.getId(), p.getOrderId(), p.getSagaId(), p.getTraceId(),
+                p.getUserId(), p.getAmount(), p.getAttemptCount());
+    }
+
+    /** A charge step 1 decided to make or to ask about: what the next steps need, read while the row was locked. */
     private record ChargeJob(UUID paymentId, String orderId, String sagaId, String traceId,
                              String userId, BigDecimal amount, int attempt) {}
 
+    /** A refund to give, read while the row was locked. */
+    private record RefundJob(UUID paymentId, String orderId, String sagaId, String traceId,
+                             String userId, BigDecimal amount, String reference, String reason) {}
+
     /**
-     * Step 1's answer. {@code found}: a due payment was there. {@code job}: the
-     * charge to make, or null when step 1 already ended the payment.
+     * Step 1's answer. {@code found}: a due payment was there. {@code gatewayCall}:
+     * what to do next, outside the transaction, or null when step 1 already ended
+     * the payment.
      */
-    private record Taken(boolean found, ChargeJob job) {
+    private record Taken(boolean found, Runnable gatewayCall) {
         static final Taken NONE_DUE = new Taken(false, null);
         static final Taken SETTLED  = new Taken(true, null);
-        static Taken toCharge(ChargeJob job) { return new Taken(true, job); }
+        static Taken toCall(Runnable gatewayCall) { return new Taken(true, gatewayCall); }
     }
-
-    /** A charge a cancel must refund, read inside the cancel's transaction. */
-    private record Refund(String reference, BigDecimal amount, String userId) {}
 }

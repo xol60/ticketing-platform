@@ -29,7 +29,7 @@ PaymentCommandConsumer  (Kafka: payment.cmd)
         └─ return ~3 ms  →  consumer thread released
 
   └─ PaymentService.cancelPayment(cmd)         — Cancel command
-        ├─ load payment; if SUCCESS → refund via gateway → publish payment.refunded
+        ├─ load payment; if SUCCESS → mark REFUND_REQUESTED → a worker refunds it
         └─ if still PENDING → mark CANCELLATION_REQUESTED → the watchdog ends it FAILED, uncharged
 
 PaymentRetryWatchdog  (SmartLifecycle: N worker threads for the life of the app)
@@ -40,12 +40,16 @@ PaymentRetryWatchdog  (SmartLifecycle: N worker threads for the life of the app)
         │        (partial index idx_payments_retry_due; other workers skip this row)
         │        CANCELLATION_REQUESTED → FAILED, uncharged
         │        past chargeDeadline    → FAILED (TICKET_HOLD_EXPIRED) + payment.failed
+        │        (both only if no charge is in doubt; else gateway.find() first, see below)
+        │        REFUND_REQUESTED       → claim-lease, gateway.refund(), then REFUNDED
         │        otherwise claim-lease (set nextRetryAt = now + 30s) — survives pod crash
-        ├─ gateway.charge()  — off Kafka thread, no DB connection held
-        └─ TX 2: SUCCESS → (after commit) publish payment.succeeded
-                 SUCCESS but cancelled meanwhile → REFUNDED, refund, payment.refunded
-                 FAILURE with attempts < MAX → schedule next backoff (5s, 15s)
-                 FAILURE with attempts ≥ MAX → mark FAILED + payment.dlq + admin alert
+        │                  and charge_in_doubt = true
+        ├─ gateway.charge(orderId, attempt)  — off Kafka thread, no DB connection held
+        └─ TX 2: charged   → SUCCESS, (after commit) publish payment.succeeded
+                 charged but cancelled meanwhile → REFUND_REQUESTED
+                 declined, attempts < MAX → schedule next backoff (5s, 15s)
+                 declined, attempts ≥ MAX → mark FAILED + payment.dlq + admin alert
+                 no answer → stays in doubt, ask again in 5s under the same attempt number
 ```
 
 ### Why the watchdog matters
@@ -72,6 +76,23 @@ after 30 seconds. The lease must be longer than the slowest gateway call.
 one that commits second fails the version check and runs again on the new state
 (`inTxRetryingOnConflict`), so a cancel is never lost.
 
+### No answer is not a no
+
+The gateway and our database cannot commit together: a timeout, a crash or a failed
+commit can leave a charge made and not written down. Three things keep the money right:
+
+- **`charge_in_doubt`** is committed before a charge is sent and cleared only by the commit
+  that records the answer. Still set when a worker takes the row again = the answer was lost.
+- **The attempt number is the idempotency key.** A charge in doubt is asked for again as the
+  same (order, attempt), which the gateway answers without charging twice. Only a declined
+  card gets a new number.
+- **Ask before ending.** If the charge is no longer wanted (cancelled, hold over),
+  `gateway.find()` says whether it was made: made → refund, never made → FAILED. While the
+  gateway cannot be reached the payment stays open.
+
+Refunds follow the same rule: `REFUND_REQUESTED` is committed first, workers call
+`gateway.refund()` every 30s until it goes through, and only then is the row `REFUNDED`.
+
 ### Idempotency
 
 Before saving, `processPayment` checks whether a payment record already exists for
@@ -96,8 +117,8 @@ chronological replay). `notification-service` consumes the DLQ and sends an admi
 | `GET`  | `/internal/payments/{orderId}`   | No (network boundary; nginx forwards only `/api/`) | Plain `PaymentResponse` or 404; saga-orchestrator asks when `payment.succeeded`/`failed` never arrived |
 
 Both read a Redis copy first (`payment:view:{orderId}`, 5 min), else the read replica.
-Only settled payments (SUCCESS, FAILED, REFUNDED) are copied; PENDING is always read
-from the database. A status change writes the copy after its commit, and the copy
+SUCCESS, FAILED, REFUND_REQUESTED and REFUNDED are copied; PENDING and
+CANCELLATION_REQUESTED are always read from the database. A status change writes the copy after its commit, and the copy
 keeps the row's `@Version`: an older write never replaces a newer one, so a late
 reader cannot put SUCCESS back over REFUNDED (`PaymentReadCache`).
 
@@ -133,24 +154,32 @@ so admins can reconstruct the failure timeline.
 
 ## Failure flows
 
-### Retryable failure (network timeout, gateway 5xx)
+### No answer (network timeout, gateway 5xx, crash, failed commit)
 
 ```
-gateway returns timeout or 5xx → UPDATE attempt_count++, nextRetryAt = now + backoff
-  → watchdog retries up to 3 times (5s, 15s)
-  → final retry fails → publish payment.failed + payment.dlq + admin notification
+outcome unknown → charge_in_doubt stays true, nextRetryAt = now + 5s (after a crash: end of lease)
+  → asked again under the SAME attempt number: the gateway returns its first answer
+  → cancelled or past the hold meanwhile → gateway.find(): charged → refund, else → FAILED
 ```
 
-### Unrecoverable failure (card permanently declined, fraud block)
+This does not use up an attempt: until the ticket's hold ends, it is asked again.
 
-Currently treated the same as retryable. The 3-retry budget burns through quickly when
-the failure is deterministic; production version could classify 4xx vs 5xx and short-circuit.
+### Declined card
+
+```
+declined → nextRetryAt = now + backoff → new charge under the next attempt number (5s, 15s)
+  → third decline → publish payment.failed + payment.dlq + admin notification
+```
+
+Every decline is retried, including permanent ones (fraud block); a production version
+could tell them apart and stop at the first.
 
 ### Refund (saga compensation after charge)
 
 ```
 Saga → payment.cmd PaymentCancelCommand
-  → if payment SUCCESS → gateway.refund(reference) → UPDATE status=REFUNDED → publish payment.refunded
+  → if payment SUCCESS → REFUND_REQUESTED → worker: gateway.refund(reference), every 30s until
+                         it goes through → REFUNDED → publish payment.refunded
   → if payment PENDING → mark CANCELLATION_REQUESTED → a worker ends it FAILED, uncharged
                          (or, if a charge is in flight and succeeds, refunds it)
 ```
@@ -175,17 +204,18 @@ ticket_id           VARCHAR(255) NOT NULL
 saga_id             VARCHAR(36)                        -- for watchdog → publisher path
 trace_id            VARCHAR(64)
 amount              NUMERIC(19,2) NOT NULL
-status              VARCHAR(32)                        -- PENDING | SUCCESS | FAILED | CANCELLATION_REQUESTED | REFUNDED
+status              VARCHAR(32)                        -- PENDING | SUCCESS | FAILED | CANCELLATION_REQUESTED | REFUND_REQUESTED | REFUNDED
 attempt_count       INT  DEFAULT 0
 next_retry_at       TIMESTAMPTZ                        -- when a worker may take it: now, end of backoff, or end of claim lease
 charge_deadline     TIMESTAMPTZ                        -- end of the ticket hold; no charge starts after it (V4)
+charge_in_doubt     BOOLEAN                            -- attempt sent, answer not recorded yet (V5)
 payment_reference   VARCHAR(255)                       -- external transaction ID
 failure_reason      VARCHAR(512)
 version             BIGINT                             -- @Version optimistic lock
 created_at, updated_at TIMESTAMPTZ
 
 -- Partial indexes
-idx_payments_retry_due  ON (next_retry_at) WHERE status IN ('PENDING', 'CANCELLATION_REQUESTED')  -- watchdog query (V4)
+idx_payments_retry_due  ON (next_retry_at) WHERE status IN ('PENDING', 'CANCELLATION_REQUESTED', 'REFUND_REQUESTED')  -- watchdog query (V5)
 idx_payments_pending    ON (created_at)    WHERE status = 'PENDING'   -- admin view
 idx_payments_success    ON (created_at DESC) WHERE status = 'SUCCESS' -- revenue reports
 ```
@@ -195,6 +225,6 @@ idx_payments_success    ON (created_at DESC) WHERE status = 'SUCCESS' -- revenue
 ## Dependencies
 
 - **PostgreSQL** (`payment_db`) — payment records + partial indexes
-- **Redis** — copies of settled payments for the read API; master-sticky flags for read routing
+- **Redis** — copies of settled payments for the read API; master-sticky flags for read routing; the simulated gateway's memory
 - **Kafka** — consume `payment.cmd`; publish `payment.succeeded`, `payment.failed`, `payment.refunded`, `payment.dlq`, `notification.send`
-- **External payment gateway** — simulated in-process by `ExternalPaymentGateway` (80% of charges succeed); no URL or API key yet
+- **External payment gateway** — the interface `ExternalPaymentGateway`; for now `SimulatedPaymentGateway` (80% of charges succeed, answers remembered in Redis for 24 h). A real provider must accept an idempotency key and let us look a charge up

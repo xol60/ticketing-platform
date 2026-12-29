@@ -21,13 +21,14 @@ import java.util.Optional;
 import java.util.Set;
 
 /**
- * Redis copy of settled payments, for {@code GET /api/payments/{orderId}}.
+ * Redis copy of charged and settled payments, for {@code GET /api/payments/{orderId}}.
  * Redis is shared by every pod, so a change made on one pod is seen on all.
  *
  * <ul>
- *   <li>Only SUCCESS, FAILED and REFUNDED are copied. PENDING and
- *       CANCELLATION_REQUESTED last seconds, so they are always read from the
- *       database; a reader that sees one leaves nothing behind.</li>
+ *   <li>PENDING and CANCELLATION_REQUESTED are not copied. They last seconds, so
+ *       they are always read from the database; a reader that sees one leaves
+ *       nothing behind. REFUND_REQUESTED is short too, but it follows SUCCESS,
+ *       whose copy it must replace.</li>
  *   <li>A status change updates the copy after its commit. Before the commit,
  *       readers still load the old row and would copy it back.</li>
  *   <li>Each copy carries the row's {@code @Version}; a write keeps the newer
@@ -45,8 +46,9 @@ class PaymentReadCache {
     static final String   KEY_PREFIX = "payment:view:";
     static final Duration TTL        = Duration.ofMinutes(5);
 
-    private static final Set<PaymentStatus> SETTLED =
-            EnumSet.of(PaymentStatus.SUCCESS, PaymentStatus.FAILED, PaymentStatus.REFUNDED);
+    private static final Set<PaymentStatus> COPIED =
+            EnumSet.of(PaymentStatus.SUCCESS, PaymentStatus.FAILED,
+                       PaymentStatus.REFUND_REQUESTED, PaymentStatus.REFUNDED);
 
     /**
      * KEYS[1]: the payment's hash. ARGV: version, JSON, lifetime in ms.
@@ -76,9 +78,9 @@ class PaymentReadCache {
         }
     }
 
-    /** Copies this row if it is settled and Redis holds no newer copy. */
+    /** Copies this row if its status is one we copy and Redis holds no newer copy. */
     void put(Payment payment) {
-        if (!SETTLED.contains(payment.getStatus()) || payment.getVersion() == null) return;
+        if (!COPIED.contains(payment.getStatus()) || payment.getVersion() == null) return;
         try {
             redisTemplate.execute(WRITE_IF_NEWER,
                     List.of(KEY_PREFIX + payment.getOrderId()),

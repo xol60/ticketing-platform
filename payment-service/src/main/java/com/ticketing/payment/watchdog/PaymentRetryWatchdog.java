@@ -15,7 +15,8 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Charges the payments that are due (PENDING) and finishes the cancels that are
- * due (CANCELLATION_REQUESTED), off the Kafka consumer threads.
+ * due (CANCELLATION_REQUESTED) and the refunds we owe (REFUND_REQUESTED), off
+ * the Kafka consumer threads.
  *
  * <h3>Why a watchdog instead of blocking in the consumer thread?</h3>
  * The previous design called {@code gateway.charge()} and {@code Thread.sleep()}

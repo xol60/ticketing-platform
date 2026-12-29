@@ -103,7 +103,7 @@ Kích thước: **S** nhỏ · **M** vừa · **L** lớn.
 - Đọc: `PricingService`: surge, `lockPrice` so giá tại thời điểm đặt (Case B khớp / Case C đã đổi), `AWAITING_PRICE_CONFIRMATION`, confirm/cancel giá, watchdog 30s, SSE giá.
 
 **B10. Payment** (M)
-- Đọc: `PaymentService` (charge/cancel/refund theo trạng thái), `ExternalPaymentGateway` (giả lập), `PaymentRetryWatchdog` (claim-lease), DLQ.
+- Đọc: `PaymentService` (charge/cancel/refund theo trạng thái), `ExternalPaymentGateway` (giao diện) và `SimulatedPaymentGateway` (giả lập), `PaymentRetryWatchdog` (claim-lease), DLQ.
 
 **B11. Compensation** (M — tổng kết giai đoạn 3)
 - Đọc: `compensateSaga`, ba flow, nhánh payment fail, saga kẹt.

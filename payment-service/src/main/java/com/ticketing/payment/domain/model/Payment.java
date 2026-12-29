@@ -80,6 +80,15 @@ public class Payment {
     @Column(name = "charge_deadline")
     private Instant chargeDeadline;
 
+    /**
+     * Attempt {@code attemptCount} was sent to the gateway and its answer is not
+     * recorded yet. True on a row whose lease has ended means the answer was lost:
+     * the buyer may have been charged, so nothing may end this payment, or start
+     * a new attempt, before the gateway has said.
+     */
+    @Column(name = "charge_in_doubt", nullable = false)
+    private boolean chargeInDoubt;
+
     @Version
     private Long version;
 

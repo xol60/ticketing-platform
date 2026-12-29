@@ -48,12 +48,6 @@ public class User {
     @Column(name = "email_verified", nullable = false)
     private boolean emailVerified = false;
 
-    @Column(name = "failed_login_attempts", nullable = false)
-    private int failedLoginAttempts = 0;
-
-    @Column(name = "locked_until")
-    private Instant lockedUntil;
-
     @CreationTimestamp
     @Column(name = "created_at", updatable = false)
     private Instant createdAt;
@@ -67,22 +61,6 @@ public class User {
         if (this.id == null) {
             this.id = UUID.randomUUID().toString();
         }
-    }
-
-    public boolean isAccountLocked() {
-        return lockedUntil != null && Instant.now().isBefore(lockedUntil);
-    }
-
-    public void recordFailedLogin() {
-        this.failedLoginAttempts++;
-        if (this.failedLoginAttempts >= 5) {
-            this.lockedUntil = Instant.now().plusSeconds(900); // 15 min lockout
-        }
-    }
-
-    public void recordSuccessfulLogin() {
-        this.failedLoginAttempts = 0;
-        this.lockedUntil = null;
     }
 
     public enum Role {

@@ -174,7 +174,8 @@ only logs a failed send, so either can be lost.
 reconcilePayments @Scheduled (10s), PRICING_LOCKED for > 30s
   └─ GET payment-service /internal/payments/{orderId}
        SUCCESS             → onPaymentSucceeded(...)  → ticket.cmd Confirm
-       FAILED / REFUNDED   → onPaymentFailed(...)     → compensateSaga()
+       FAILED / REFUND_REQUESTED / REFUNDED
+                           → onPaymentFailed(...)     → compensateSaga()
        PENDING / CANCELLATION_REQUESTED / 404 / error → ask again next tick
 ```
 

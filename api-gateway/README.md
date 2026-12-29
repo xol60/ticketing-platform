@@ -11,7 +11,7 @@ Spring Cloud Gateway — the single entry point for all client traffic. Handles 
 - **Routing** — path-based routing to each microservice
 - **JWT Authentication** — validates tokens once; sets `X-User-Id`, `X-User-Role` headers for downstream services
 - **Request tracing** — generates `X-Trace-Id` and propagates it on every request
-- **Rate limiting** — sliding window counter per `userId:IP` stored in Redis (configurable requests/second)
+- **Rate limiting** — sliding window counter per client IP stored in Redis (configurable requests/second)
 - **Circuit breaking** — Resilience4j circuit breaker per upstream service
 
 ---
@@ -21,7 +21,7 @@ Spring Cloud Gateway — the single entry point for all client traffic. Handles 
 ```
 Incoming request
   → TraceIdFilter          (inject/propagate X-Trace-Id)
-  → SlidingWindowRateLimiter (Redis key: "rate:{userId}:{ip}")
+  → SlidingWindowRateLimiter (Redis key: "rl:{ip}")
   → AuthFilter             (skip public paths; validate JWT from header/Redis)
   → Spring Cloud Gateway routing
   → downstream service
@@ -43,7 +43,8 @@ Incoming request
 
 ### Rate limiting
 
-Redis sliding window per user (`rate:{userId}:{ip}`). Requests exceeding the window return `429 Too Many Requests`. Window size and limit are configurable via `application.yml`.
+Redis sliding window per client IP (`rl:{ip}`). Not per user: the limiter runs before
+authentication, and the `X-User-Id` it could read there is whatever the client sent. Requests exceeding the window return `429 Too Many Requests`. Window size and limit are configurable via `application.yml`.
 
 ---
 

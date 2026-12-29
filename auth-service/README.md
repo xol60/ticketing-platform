@@ -22,7 +22,7 @@ Manages user identity: registration, login, JWT issuance (access + refresh token
 AuthController
   → AuthService
       ├── Register: hash password → save user → issue tokens
-      ├── Login:    verify password → check account state → issue tokens → store session in Redis
+      ├── Login:    check account state → count the attempt → verify password → issue tokens
       ├── Refresh:  validate refresh token → revoke old → issue new pair
       └── Logout:   revoke access + refresh tokens in Redis
 ```
@@ -40,6 +40,20 @@ The gateway validates access tokens by checking:
 1. Signature (shared `JWT_SECRET`)
 2. Expiry
 3. Redis revocation set (`revoked:{jti}`)
+
+### Password guessing
+
+Five wrong passwords for one account from one IP address, then that address waits 15 minutes
+for that account (`423`, with the seconds left). `LoginAttemptStore` keeps the count in
+redis-security under `login_attempts:{userId}:{ip}`:
+
+- **Account + address**, not account alone: otherwise anyone could lock a buyer out before a sale.
+- **Counted before the password is checked**, in one Lua script, so guesses sent together
+  still get five checks in all.
+- **Not in the `users` table**: a failed login throws, which rolled the old count back with the
+  transaction. `failed_login_attempts` and `locked_until` are no longer used.
+
+It does not stop someone guessing from many addresses.
 
 ### Master/slave consistency
 
@@ -71,7 +85,8 @@ before forwarding. Scripts get the token from curl's cookie jar
 
 ```
 POST /api/auth/login { emailOrUsername, password }
-  → Load user from DB (master), verify bcrypt password
+  → Load user from DB (master); 5 wrong passwords from this IP → 423
+  → Verify bcrypt password
   → New refresh-token family (one per device session)
   → Store SHA-256 of the refresh token in refresh_tokens
   → Set-Cookie: access_token (JWT, 15m) + refresh_token (opaque, 7d)

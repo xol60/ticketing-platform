@@ -170,7 +170,7 @@ Saturated throughput of `order.created` in the 250/s step:
 The wait is measured from order creation (`orders.created_at`) to the order
 becoming CONFIRMED (`orders.updated_at`). There are two kinds of wait:
 
-- **Wait by design.** The fake payment gateway (`ExternalPaymentGateway`)
+- **Wait by design.** The fake payment gateway (`SimulatedPaymentGateway`)
   declines 20% of charge attempts. Payment tries at most 3 times, pausing 5 s and
   then 15 s between tries (`PaymentService.BACKOFF_S`). So ~20% of orders wait
   ≥ 5 s longer and ~4% wait ~20 s longer, even on an idle system. That is why p95

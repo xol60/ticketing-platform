@@ -11,6 +11,7 @@ import com.ticketing.auth.dto.response.UserResponse;
 import com.ticketing.auth.exception.AuthException;
 import com.ticketing.auth.kafka.SecurityEventProducer;
 import com.ticketing.auth.security.JwtTokenService;
+import com.ticketing.auth.security.LoginAttemptStore;
 import com.ticketing.auth.security.RefreshGraceStore;
 import com.ticketing.auth.security.TokenGenerationStore;
 import com.ticketing.auth.security.TokenRevocationStore;
@@ -28,6 +29,7 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 
@@ -47,6 +49,7 @@ class AuthServiceTest {
     @Mock TokenGenerationStore   tokenGenerations;
     @Mock SecurityEventProducer  securityEventProducer;
     @Mock RefreshGraceStore      graceStore;
+    @Mock LoginAttemptStore      loginAttempts;
 
     @InjectMocks AuthService authService;
 
@@ -54,7 +57,7 @@ class AuthServiceTest {
         return User.builder()
                 .id("user-001").email("alice@example.com").username("alice")
                 .passwordHash("hashed").role(User.Role.USER)
-                .enabled(true).failedLoginAttempts(0).build();
+                .enabled(true).build();
     }
 
     /** save() as JPA does it: @PrePersist assigns the id. */
@@ -150,6 +153,7 @@ class AuthServiceTest {
             req.setPassword("Password@1234");
 
             when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
+            when(loginAttempts.take("user-001", "127.0.0.1")).thenReturn(Duration.ZERO);
             when(passwordEncoder.matches("Password@1234", "hashed")).thenReturn(true);
             when(tokenGenerations.current("user-001")).thenReturn(3L);
             when(jwtTokenService.generateAccessToken(user, 3L)).thenReturn("access.token");
@@ -157,7 +161,6 @@ class AuthServiceTest {
             when(jwtTokenService.hashRefreshToken("raw-refresh-token")).thenReturn("hashed-rt");
             when(jwtTokenService.refreshTokenExpirySeconds()).thenReturn(604800L);
             saveAssignsIds();
-            when(userRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
             IssuedTokens issued = authService.login(req, "127.0.0.1", "TestAgent");
 
@@ -173,36 +176,37 @@ class AuthServiceTest {
         }
 
         @Test
-        @DisplayName("throws on wrong password and increments failed attempts")
+        @DisplayName("throws on wrong password and keeps the attempt counted")
         void login_wrongPassword() {
             var req = new LoginRequest();
             req.setEmailOrUsername("alice@example.com");
             req.setPassword("wrong");
 
             when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
+            when(loginAttempts.take("user-001", "127.0.0.1")).thenReturn(Duration.ZERO);
             when(passwordEncoder.matches("wrong", "hashed")).thenReturn(false);
-            when(userRepository.save(any())).thenAnswer(inv -> inv.getArgument(0));
 
             assertThatThrownBy(() -> authService.login(req, "127.0.0.1", "agent"))
                     .isInstanceOf(AuthException.class)
                     .hasMessageContaining("Invalid");
 
-            assertThat(user.getFailedLoginAttempts()).isEqualTo(1);
+            verify(loginAttempts, never()).clear(any(), any());
         }
 
         @Test
-        @DisplayName("throws when account is locked")
+        @DisplayName("throws when account is locked, without checking the password")
         void login_accountLocked() {
-            user.setLockedUntil(Instant.now().plusSeconds(300));
             var req = new LoginRequest();
             req.setEmailOrUsername("alice@example.com");
             req.setPassword("Password@1234");
 
             when(userRepository.findByEmail("alice@example.com")).thenReturn(Optional.of(user));
+            when(loginAttempts.take("user-001", "127.0.0.1")).thenReturn(Duration.ofSeconds(300));
 
             assertThatThrownBy(() -> authService.login(req, "127.0.0.1", "agent"))
                     .isInstanceOf(AuthException.class)
                     .hasMessageContaining("locked");
+            verifyNoInteractions(passwordEncoder);
         }
     }
 

@@ -73,7 +73,7 @@ class PaymentChargeDeadlineTest {
         registry.add("spring.datasource.password", POSTGRES::getPassword);
     }
 
-    /** Only the persistence layer; ddl-auto=validate checks the entity against V4. */
+    /** Only the persistence layer; ddl-auto=validate checks the entity against the migrations. */
     @Configuration
     @ImportAutoConfiguration({
             DataSourceAutoConfiguration.class,
@@ -129,7 +129,7 @@ class PaymentChargeDeadlineTest {
         PaymentChargeCommand cmd = chargeWithDeadline(Instant.now().plusSeconds(120));
         service.processPayment(cmd);
         when(gateway.charge(anyString(), anyInt()))
-                .thenThrow(new ExternalPaymentGateway.PaymentGatewayException("declined"));
+                .thenReturn(ExternalPaymentGateway.PaymentResult.declined("declined"));
         service.processNextDue();          // attempt 1 fails, retry in 5 s
 
         // Time passes: the retry is due, but the hold ended meanwhile.
@@ -193,7 +193,7 @@ class PaymentChargeDeadlineTest {
         // The cancel lands while the gateway call is in flight; then the call fails.
         when(gateway.charge(anyString(), anyInt())).thenAnswer(call -> {
             service.cancelPayment(cancelOf(cmd));
-            throw new ExternalPaymentGateway.PaymentGatewayException("declined");
+            return ExternalPaymentGateway.PaymentResult.declined("declined");
         });
 
         service.processNextDue();
@@ -214,6 +214,8 @@ class PaymentChargeDeadlineTest {
             return new ExternalPaymentGateway.PaymentResult(true, "PAY-LATE", null);
         });
 
+        service.processNextDue();
+        assertThat(paymentOf(cmd).getStatus()).isEqualTo(PaymentStatus.REFUND_REQUESTED);
         service.processNextDue();
 
         assertThat(paymentOf(cmd).getStatus()).isEqualTo(PaymentStatus.REFUNDED);

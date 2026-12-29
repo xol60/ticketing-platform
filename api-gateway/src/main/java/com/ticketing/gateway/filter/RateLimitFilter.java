@@ -23,8 +23,10 @@ import java.util.Optional;
 /**
  * Filter order 2 — rate limiter.
  *
- * Rate limit key = IP + ":" + userId (or just IP for unauthenticated requests).
- * Authenticated users get a higher limit via per-user bucketing.
+ * Rate limit key = the client's IP. Not the user: this runs before AuthFilter, so
+ * nobody has been identified yet. The X-User-Id header seen here is whatever the
+ * client sent, and using it gave a fresh bucket to anyone who made up a new value
+ * for each request.
  * Returns 429 with JSON body on breach, including the traceId.
  */
 @Slf4j
@@ -49,23 +51,15 @@ public class RateLimitFilter implements GlobalFilter, Ordered {
         }
 
         String ip      = resolveIp(exchange);
-        String userId  = exchange.getRequest().getHeaders().getFirst("X-User-Id");
         String path    = exchange.getRequest().getPath().value();
         String traceId = (String) exchange.getAttributes().get(TraceIdFilter.TRACE_ID_ATTR);
 
-        // Bucket: authenticated users get their own bucket (higher limit),
-        // anonymous requests share an IP-only bucket (lower limit)
-        String windowKey = (userId != null && !userId.isBlank())
-                ? ip + ":" + userId
-                : ip;
-
-        return rateLimiter.isAllowed(windowKey, RoutedPath.of(exchange.getRequest()))
+        return rateLimiter.isAllowed(ip, RoutedPath.of(exchange.getRequest()))
                 .flatMap(allowed -> {
                     if (allowed) {
                         return chain.filter(exchange);
                     }
-                    log.warn("Rate limit exceeded for key={} path={} trace={}",
-                            windowKey, path, traceId);
+                    log.warn("Rate limit exceeded for ip={} path={} trace={}", ip, path, traceId);
                     return rejectWith429(exchange, traceId);
                 });
     }
